@@ -37,6 +37,9 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
     resolveMediaUrl,
     sanitizeCssUrl,
     applyTheme,
+    saveSettings,
+    ensureGreetingFonts,
+    releaseVideoDecoder,
     syncEmptyGreeting,
     syncUiPowerState,
     playOneShotTaskAudio,
@@ -44,27 +47,96 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
     mountBootSequence,
     triggerSketchBloomReveal,
   } = ctx;
+
+  let sliderRaf = 0;
+  let pendingSliderPatch = null;
+
+  function flushPendingSliderPatch() {
+    if (sliderRaf) {
+      cancelAnimationFrame(sliderRaf);
+      sliderRaf = 0;
+    }
+    if (pendingSliderPatch) {
+      const patch = pendingSliderPatch;
+      pendingSliderPatch = null;
+      applyTheme(patch, { debounceSave: true });
+    }
+  }
+
+  function scheduleSliderApply(patch) {
+    pendingSliderPatch = Object.assign(pendingSliderPatch || {}, patch);
+    if (!sliderRaf) {
+      sliderRaf = requestAnimationFrame(() => {
+        sliderRaf = 0;
+        if (pendingSliderPatch) {
+          const next = pendingSliderPatch;
+          pendingSliderPatch = null;
+          applyTheme(next, { debounceSave: true });
+        }
+      });
+    }
+  }
+
+  function releaseStudioVideoThumbs(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    root.querySelectorAll('video.agy-saved-vid-thumb').forEach((v) => {
+      if (typeof releaseVideoDecoder === 'function') {
+        releaseVideoDecoder(v);
+      } else {
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch (e) {}
+      }
+    });
+  }
+
+  function closeStudioModal(backdrop) {
+    flushPendingSliderPatch();
+    if (window.__AGY_MODAL_AC__) {
+      try { window.__AGY_MODAL_AC__.abort(); } catch (e) {}
+      window.__AGY_MODAL_AC__ = null;
+    }
+    const bd = backdrop || document.getElementById('agy-custom-theme-modal-backdrop');
+    if (bd) {
+      releaseStudioVideoThumbs(bd);
+      bd.remove();
+    }
+  }
+
+  function mediaInventorySig(inv) {
+    if (!inv || typeof inv !== 'object') return '';
+    const ser = (arr) => (Array.isArray(arr) ? arr : [])
+      .map((it) => `${canonicalMediaKey(it && it.url)}|${(it && it.name) || ''}`)
+      .join('\n');
+    return `${ser(inv.images)}\x1f${ser(inv.videos)}\x1f${ser(inv.audios)}`;
+  }
+
   function compressAvatarFile(file, callback) {
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
+        const size = 192;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
         try {
-          const size = 192;
-          const canvas = document.createElement('canvas');
-          canvas.width = size;
-          canvas.height = size;
-          const ctx = canvas.getContext('2d');
+          const c2d = canvas.getContext('2d');
           const natW = img.naturalWidth || size;
           const natH = img.naturalHeight || size;
           const side = Math.min(natW, natH);
           const sx = Math.max(0, Math.floor((natW - side) / 2));
           const sy = Math.max(0, Math.floor((natH - side) / 2));
-          ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+          c2d.drawImage(img, sx, sy, side, side, 0, 0, size, size);
           const out = canvas.toDataURL('image/webp', 0.88);
           callback(out && out.startsWith('data:image/webp') ? out : canvas.toDataURL('image/png'));
         } catch (e) {
           callback(String(reader.result || ''));
+        } finally {
+          canvas.width = 0;
+          canvas.height = 0;
         }
       };
       img.onerror = () => callback(String(reader.result || ''));
@@ -108,10 +180,10 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
       document.body.appendChild(backdrop);
 
       backdrop.addEventListener('click', (e) => {
-        if (e.target === backdrop) backdrop.style.display = 'none';
+        if (e.target === backdrop) closeStudioModal(backdrop);
       });
       backdrop.querySelector('#agy-theme-modal-close-btn').addEventListener('click', () => {
-        backdrop.style.display = 'none';
+        closeStudioModal(backdrop);
       });
       backdrop.querySelector('#agy-studio-master-toggle').addEventListener('click', () => {
         applyTheme({ themeEnabled: !getState().themeEnabled });
@@ -121,8 +193,8 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
       }
       window.__AGY_MODAL_AC__ = new AbortController();
       window.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && backdrop.style.display !== 'none') {
-          backdrop.style.display = 'none';
+        if (e.key === 'Escape' && backdrop.isConnected) {
+          closeStudioModal(backdrop);
         }
       }, { signal: window.__AGY_MODAL_AC__.signal });
     }
@@ -134,6 +206,7 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
   }
 
   function renderThemePanels(container) {
+    releaseStudioVideoThumbs(container);
     const st = getState();
     const mainTheme = THEMES[st.themeName] || THEMES[DEFAULT_THEME_KEY];
     const effUserAv = st.userAvatar === 'none' ? '' : (st.userAvatar || mainTheme.userAvatar || '');
@@ -421,8 +494,9 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
     slider.addEventListener('input', (e) => {
       const v = parseInt(e.target.value, 10);
       valLabel.textContent = v + '%';
-      applyTheme({ dimming: v }, { debounceSave: true });
+      scheduleSliderApply({ dimming: v });
     });
+    slider.addEventListener('change', flushPendingSliderPatch);
 
     const wpToggle = container.querySelector('#agy-wp-toggle');
     wpToggle.addEventListener('change', (e) => {
@@ -471,24 +545,30 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
     const bootToggle = container.querySelector('#agy-boot-toggle');
     if (bootToggle) {
       bootToggle.addEventListener('change', (e) => {
-        applyTheme({ bootIntro: e.target.checked });
+        saveSettings({ bootIntro: e.target.checked });
       });
     }
     const sketchToggle = container.querySelector('#agy-sketch-toggle');
     if (sketchToggle) {
       sketchToggle.addEventListener('change', (e) => {
-        applyTheme({ sketchReveal: e.target.checked });
+        saveSettings({ sketchReveal: e.target.checked });
       });
     }
     const greetingToggle = container.querySelector('#agy-greeting-toggle');
     if (greetingToggle) {
       greetingToggle.addEventListener('change', (e) => {
-        applyTheme({ tawaGreeting: e.target.checked });
+        const nextSt = saveSettings({ tawaGreeting: e.target.checked });
+        if (nextSt.themeEnabled) {
+          if (nextSt.tawaGreeting && typeof ensureGreetingFonts === 'function') {
+            ensureGreetingFonts();
+          }
+          syncEmptyGreeting(nextSt);
+        }
+        syncUiPowerState(nextSt);
       });
     }
     function closeHostModalsForPreview() {
-      const bd = document.getElementById('agy-custom-theme-modal-backdrop');
-      if (bd) bd.style.display = 'none';
+      closeStudioModal(document.getElementById('agy-custom-theme-modal-backdrop'));
       const settingsBox = document.querySelector('.settings-modal-container');
       if (settingsBox) {
         const sr = settingsBox.getBoundingClientRect();
@@ -731,8 +811,9 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
       blurSlider.addEventListener('input', (e) => {
         const v = parseInt(e.target.value, 10);
         if (blurLabel) blurLabel.textContent = v + 'px';
-        applyTheme({ glassBlur: v }, { debounceSave: true });
+        scheduleSliderApply({ glassBlur: v });
       });
+      blurSlider.addEventListener('change', flushPendingSliderPatch);
     }
 
     const avSizeSlider = container.querySelector('#agy-av-size');
@@ -741,8 +822,9 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
       avSizeSlider.addEventListener('input', (e) => {
         const v = parseInt(e.target.value, 10);
         if (avSizeVal) avSizeVal.textContent = v + 'px';
-        applyTheme({ avatarSize: v }, { debounceSave: true });
+        scheduleSliderApply({ avatarSize: v });
       });
+      avSizeSlider.addEventListener('change', flushPendingSliderPatch);
     }
 
     const avRadSlider = container.querySelector('#agy-av-rad');
@@ -753,8 +835,9 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
         if (avRadVal) avRadVal.textContent = v + '%';
         if (userAvPreview) userAvPreview.style.borderRadius = v + '%';
         if (agentAvPreview) agentAvPreview.style.borderRadius = v + '%';
-        applyTheme({ avatarRadius: v }, { debounceSave: true });
+        scheduleSliderApply({ avatarRadius: v });
       });
+      avRadSlider.addEventListener('change', flushPendingSliderPatch);
     }
 
     const exportBtn = container.querySelector('#agy-export-btn');
@@ -813,6 +896,11 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
 
     const resetBtn = container.querySelector('#agy-reset-btn');
     resetBtn.addEventListener('click', () => {
+      if (sliderRaf) {
+        cancelAnimationFrame(sliderRaf);
+        sliderRaf = 0;
+      }
+      pendingSliderPatch = null;
       localStorage.removeItem(STORAGE_ENABLED);
       localStorage.removeItem(STORAGE_CUSTOM_WP);
       localStorage.removeItem(STORAGE_CUSTOM_VIDEO);
@@ -915,7 +1003,7 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
     const greetingMsgEl = container.querySelector('#agy-greeting-msg');
 
     function renderTaskVoiceList() {
-      if (!taskVoiceListEl) return;
+      if (!container.isConnected || !taskVoiceListEl) return;
       const voices = getMediaLibrary('audio');
       if (voices.length === 0) {
         taskVoiceListEl.innerHTML = `<div style="font-size: 11.5px; color: #71717a; padding: 6px 2px;">No voice files yet. Click "Add Voice" to load one or more .mp3/.wav/.ogg/.m4a files.</div>`;
@@ -946,14 +1034,14 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
 
     if (taskVoiceToggle) {
       taskVoiceToggle.addEventListener('change', (e) => {
-        applyTheme({ taskVoiceEnabled: e.target.checked });
+        saveSettings({ taskVoiceEnabled: e.target.checked });
       });
     }
     if (taskVoiceVolSlider) {
       taskVoiceVolSlider.addEventListener('input', (e) => {
         const v = parseInt(e.target.value, 10);
         if (taskVoiceVolVal) taskVoiceVolVal.textContent = v + '%';
-        applyTheme({ taskVoiceVol: v }, { debounceSave: true });
+        saveSettings({ taskVoiceVol: v }, { debounceSave: true });
       });
     }
     if (taskVoiceTestBtn) {
@@ -984,7 +1072,7 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
           }
         }
         taskVoiceUpload.value = '';
-        applyTheme({ taskVoices: nextVoices, taskVoiceEnabled: true });
+        saveSettings({ taskVoices: nextVoices, taskVoiceEnabled: true });
         if (taskVoiceToggle) taskVoiceToggle.checked = true;
         if (uploadStatus) uploadStatus.textContent = `Added ${files.length} voice(s) (${nextVoices.length} total)!`;
         renderTaskVoiceList();
@@ -1001,10 +1089,14 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
     if (greetingSaveBtn && greetingLinesEl) {
       greetingSaveBtn.addEventListener('click', () => {
         const lines = normalizeGreetingLines(greetingLinesEl.value.split(/\r?\n/));
-        applyTheme({ customGreetings: lines, tawaGreeting: true });
+        const nextSt = saveSettings({ customGreetings: lines, tawaGreeting: true });
         if (greetingToggle) greetingToggle.checked = true;
+        if (nextSt.tawaGreeting && typeof ensureGreetingFonts === 'function') {
+          ensureGreetingFonts();
+        }
         window.__AGY_GREETING_NEED_FRESH__ = true;
-        syncEmptyGreeting();
+        syncEmptyGreeting(nextSt);
+        syncUiPowerState(nextSt);
         if (greetingMsgEl) {
           greetingMsgEl.textContent = lines.length > 0 ? `Saved (${lines.length} line${lines.length > 1 ? 's' : ''})` : 'Cleared custom greetings';
           setTimeout(() => { if (greetingMsgEl) greetingMsgEl.textContent = ''; }, 2000);
@@ -1014,9 +1106,10 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
     if (greetingResetBtn && greetingLinesEl) {
       greetingResetBtn.addEventListener('click', () => {
         greetingLinesEl.value = '';
-        applyTheme({ customGreetings: [] });
+        const nextSt = saveSettings({ customGreetings: [] });
         window.__AGY_GREETING_NEED_FRESH__ = true;
-        syncEmptyGreeting();
+        syncEmptyGreeting(nextSt);
+        syncUiPowerState(nextSt);
         if (greetingMsgEl) {
           greetingMsgEl.textContent = 'Cleared greeting list';
           setTimeout(() => { if (greetingMsgEl) greetingMsgEl.textContent = ''; }, 2000);
@@ -1052,7 +1145,11 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
       } else if (!isVideo && !isAudio && isSameMediaUrl(curSt.customWp, targetUrl)) {
         patch.customWp = '';
       }
-      applyTheme(patch);
+      if (isAudio) {
+        saveSettings(patch);
+      } else {
+        applyTheme(patch);
+      }
       if (uploadStatus) {
         uploadStatus.textContent = isVideo ? 'Removed video from library!' : (isAudio ? 'Removed voice from list!' : 'Removed image from library!');
       }
@@ -1063,9 +1160,32 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
       }
     }
 
+    function syncPresetSelectionUi(host, isVideoTab) {
+      if (!host) return;
+      const curSt = getState();
+      const activeCustom = isVideoTab ? curSt.customVideo : curSt.customWp;
+      host.querySelectorAll('.agy-preset-card').forEach((card) => {
+        const isSel = card.dataset.name === curSt.themeName && !activeCustom;
+        card.style.border = isSel ? '1.5px solid #f4f4f5' : '1px solid rgba(255, 255, 255, 0.12)';
+        const slot = card.querySelector('.agy-card-check-slot');
+        if (slot) slot.innerHTML = isSel ? CHECK_SVG : '';
+      });
+      host.querySelectorAll('.agy-saved-media-card').forEach((card) => {
+        const url = card.dataset.url || '';
+        const isSel = isVideoTab
+          ? isSameMediaUrl(curSt.customVideo, url)
+          : isSameMediaUrl(curSt.customWp, url);
+        card.style.border = isSel ? '1.5px solid #f4f4f5' : '1px solid rgba(255, 255, 255, 0.12)';
+        const slot = card.querySelector('.agy-card-check-slot');
+        if (slot) slot.innerHTML = isSel ? CHECK_SVG : '';
+      });
+    }
+
     function renderPresetsSection() {
+      if (!container.isConnected) return;
       const host = container.querySelector('#agy-presets-section');
       if (!host) return;
+      releaseStudioVideoThumbs(host);
       const curSt = getState();
       const isVideoTab = curSt.wpMode === 'video';
       const builtInKeys = THEME_KEYS.filter((name) => {
@@ -1172,7 +1292,7 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
           });
 
           updateInputPreviews(name);
-          renderPresetsSection();
+          syncPresetSelectionUi(host, isVideoTab);
         });
       });
 
@@ -1200,7 +1320,7 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
             if (uploadStatus) uploadStatus.textContent = '';
           }
           if (wpToggle) wpToggle.checked = true;
-          renderPresetsSection();
+          syncPresetSelectionUi(host, isVideoTab);
           triggerRevealOnReady(kind);
         });
       });
@@ -1237,12 +1357,15 @@ window.__AGY_LAZY_STUDIO__ = function(ctx) {
         if (!resp.ok) return;
         const info = await resp.json();
         if (info && info.ok) {
-          window.__AGY_USER_MEDIA__ = {
+          const prevSig = mediaInventorySig(window.__AGY_USER_MEDIA__);
+          const nextMedia = {
             images: Array.isArray(info.images) ? info.images : [],
             videos: Array.isArray(info.videos) ? info.videos : [],
             audios: Array.isArray(info.audios) ? info.audios : []
           };
-          if (document.body.contains(container)) {
+          const nextSig = mediaInventorySig(nextMedia);
+          window.__AGY_USER_MEDIA__ = nextMedia;
+          if (container.isConnected && nextSig !== prevSig) {
             renderPresetsSection();
             renderTaskVoiceList();
           }

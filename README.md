@@ -5,10 +5,16 @@ A prebuilt dynamic wallpaper, Boot HUD, and frosted-glass UI customizer for **An
 ![Antigravity Custom Theme Preview](docs/demo.webp)
 
 > **Upstream Credits & License (MIT):**
+> - Optimized fork maintained at [fahmi0812/Agikit-Thema](https://github.com/fahmi0812/Agikit-Thema) (MIT License), forked from [tarsisius-nanda/antigravity-custom-theme-mod](https://github.com/tarsisius-nanda/antigravity-custom-theme-mod)
 > - Forked and adapted from [furinamikuvn/antigravity-custom-theme-mod](https://github.com/furinamikuvn/antigravity-custom-theme-mod) (MIT License)
 > - Originally based on [giakiet22102006/antigravity-custom-theme-skill](https://github.com/giakiet22102006/antigravity-custom-theme-skill) (MIT License)
 >
-> **Enhancements in this fork (`tarsisius-nanda/antigravity-custom-theme-mod`):**
+> **Performance & Reliability Enhancements in `fahmi0812/Agikit-Thema`:**
+> - **Rust Daemon, Config & WebSocket (`src/ws.rs`, `src/config.rs`, `src/daemon.rs`):** 4 KiB buffered WebSocket frame reads with read-timeout state tracking, serialized atomic config updates (`CONFIG_LOCK` + unique temp files + corrupt-file protection + dirty-only writes), and shared `Arc<String>` single-escape CDP payload broadcast on hot-reload.
+> - **Rust HTTP Media Server (`src/media.rs`):** RFC 9110 `ETag` / `304 Not Modified` validation, strict `immutable` caching for versioned `dist/` lazy bundles, lightweight `MAX_CONCURRENT_CONNS = 32` concurrency cap (`503` backpressure), 2-pass size-bucketed media dedup (skipping MD5 for unique file sizes), deferred-delete lazy MD5, and single-buffer 64 KiB file streaming.
+> - **Electron JS Runtime (`engine/core.js`, `engine/studio.js`, `engine/boot.js`, `engine/reveal.js`):** Split dynamic slider `<style>` sheet with rAF-coalesced slider fast-path, `0` `:has()` / `0` live `backdrop-filter: blur(...)` / `0` `will-change: transform`, Agy-owned MutationObserver filtering & cached DOM/greeting refs, deterministic `<video>` decoder & `AudioContext` teardown, and `document.hidden` short-circuiting during sketch reveal.
+>
+> **Enhancements inherited from `tarsisius-nanda/antigravity-custom-theme-mod`:**
 > - **Full English UI:** Translated the Custom Theme Studio modal and Boot HUD sequences into English.
 > - **Instant ON / OFF Toggle:** Added a one-click `ON` / `OFF` pill in the left sidebar and a master switch in Custom Theme Studio so you can revert to the default Antigravity UI anytime while preserving all presets and settings.
 > - **Antigravity v44+ Sidebar Compatibility:** Updated sidebar button injection to anchor cleanly under `Plugins` / `Automations` as well as `Customizations`.

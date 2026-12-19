@@ -172,6 +172,10 @@ fn cli_build_lazy_http_payload_and_syntax_check() {
             && !compiled.contains("backdrop-filter:blur("),
         "Built payload must contain zero live backdrop-filter blur rules"
     );
+    assert!(
+        !compiled.contains("will-change: transform"),
+        "Built payload must contain zero will-change: transform rules"
+    );
 
     for js_file in ["theme_payload.js", "studio.js", "boot.js", "reveal.js"] {
         let fp = tmp.path().join(js_file);
@@ -215,7 +219,41 @@ fn media_server_full_http_contract() {
     assert!(hdr.contains("Content-Type: video/mp4"));
     assert!(hdr.contains("Accept-Ranges: bytes"));
     assert!(hdr.contains("Cache-Control: public, max-age=86400"));
+    assert!(hdr.contains("ETag:"));
     assert_eq!(body, demo_bytes);
+    let etag = hdr
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("etag").then(|| v.trim().to_string())
+        })
+        .expect("ETag header on 200 OK");
+
+    // 1b. GET /assets/demo.mp4 with matching If-None-Match -> 304 Not Modified (CORS + ETag, no Content-Length, empty body)
+    let (st_304, hdr_304, body_304) = http_raw(
+        port,
+        format!(
+            "GET /assets/demo.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st_304, 304);
+    assert!(hdr_304.contains("Access-Control-Allow-Origin: *"));
+    assert!(hdr_304.contains(&format!("ETag: {etag}")));
+    assert!(!hdr_304.to_ascii_lowercase().contains("content-length"));
+    assert!(body_304.is_empty());
+
+    // 1c. GET /assets/demo.mp4 with If-None-Match + Range: bytes=0-7 -> 206 Partial Content (exact 8 bytes)
+    let (st_inm_r, hdr_inm_r, body_inm_r) = http_raw(
+        port,
+        format!(
+            "GET /assets/demo.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nIf-None-Match: {etag}\r\nRange: bytes=0-7\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st_inm_r, 206);
+    assert!(hdr_inm_r.contains("Content-Range: bytes 0-7/64"));
+    assert_eq!(body_inm_r, &demo_bytes[0..8]);
 
     // 2. HEAD /assets/demo.mp4 -> 200 OK, empty body
     let (st_head, hdr_head, body_head) = http_raw(
@@ -293,7 +331,26 @@ fn media_server_full_http_contract() {
     );
     assert_eq!(st_eng, 200);
     assert!(hdr_eng.contains("application/javascript"));
+    assert!(hdr_eng.contains("Cache-Control: public, max-age=86400"));
     assert!(body_eng.starts_with(b"window.__AGY_LAZY_STUDIO__"));
+
+    let dist_dir = tmp.path().join("dist");
+    fs::create_dir_all(&dist_dir).expect("create dist dir");
+    fs::write(
+        dist_dir.join("studio.js"),
+        b"window.__AGY_LAZY_STUDIO__=function(){/*dist*/};",
+    )
+    .expect("write dist/studio.js");
+    let (st_dist, hdr_dist, body_dist) = http_raw(
+        port,
+        format!(
+            "GET /engine/studio.js?v=12345678 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(st_dist, 200);
+    assert!(hdr_dist.contains("Cache-Control: public, max-age=31536000, immutable"));
+    assert!(body_dist.starts_with(b"window.__AGY_LAZY_STUDIO__=function(){/*dist*/};"));
 
     // 7. OPTIONS /upload -> 204 with CORS
     let (st_opt, hdr_opt, _) = http_raw(

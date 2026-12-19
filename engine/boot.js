@@ -6,6 +6,7 @@ window.__AGY_LAZY_BOOT__ = function(ctx, forceReplay = false) {
     sanitizeCssUrl,
     clearBootTimers,
     stopBootAudio,
+    closeBootAudioContext,
     teardownBootOverlay,
     scheduleRevealWhenReady,
   } = ctx;
@@ -204,7 +205,7 @@ window.__AGY_LAZY_BOOT__ = function(ctx, forceReplay = false) {
       #agy-boot-overlay .agy-dot-grid-small { font-size: 10px; letter-spacing: 0.48em; color: #52525b; line-height: 1.8; }
       #agy-boot-overlay .agy-hex-column {
         position: absolute; right: 36px; top: 50%; transform: translateY(-50%); font-size: 9.5px; line-height: 1.85;
-        color: rgba(255,255,255,0.24); letter-spacing: 0.16em; text-align: right; pointer-events: none; opacity: 0; transition: opacity 0.3s ease;
+        color: rgba(255,255,255,0.24); letter-spacing: 0.16em; text-align: right; white-space: pre; pointer-events: none; opacity: 0; transition: opacity 0.3s ease;
       }
       #agy-boot-overlay .agy-hex-column.visible { opacity: 1; }
 
@@ -390,24 +391,28 @@ window.__AGY_LAZY_BOOT__ = function(ctx, forceReplay = false) {
     outlinePath.style.strokeDashoffset = `${outlineTotalLen}`;
 
     let currentStage = 0;
-    let bootActx = null;
     const bootStartMs = performance.now();
 
     function playClickSfx(freq = 640, dur = 0.06, vol = 0.045) {
       try {
-        bootActx = bootActx || new (window.AudioContext || window.webkitAudioContext)();
-        if (bootActx.state === 'suspended') bootActx.resume();
-        const osc = bootActx.createOscillator();
-        const g = bootActx.createGain();
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        if (!window.__AGY_BOOT_ACTX__ || window.__AGY_BOOT_ACTX__.state === 'closed') {
+          window.__AGY_BOOT_ACTX__ = new AC();
+        }
+        const actx = window.__AGY_BOOT_ACTX__;
+        if (actx.state === 'suspended') actx.resume();
+        const osc = actx.createOscillator();
+        const g = actx.createGain();
         osc.type = 'triangle';
-        osc.frequency.setValueAtTime(freq, bootActx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(freq * 1.45, bootActx.currentTime + dur);
-        g.gain.setValueAtTime(vol, bootActx.currentTime);
-        g.gain.exponentialRampToValueAtTime(0.001, bootActx.currentTime + dur);
+        osc.frequency.setValueAtTime(freq, actx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(freq * 1.45, actx.currentTime + dur);
+        g.gain.setValueAtTime(vol, actx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + dur);
         osc.connect(g);
-        g.connect(bootActx.destination);
+        g.connect(actx.destination);
         osc.start();
-        osc.stop(bootActx.currentTime + dur);
+        osc.stop(actx.currentTime + dur);
       } catch (e) {}
     }
 
@@ -419,7 +424,18 @@ window.__AGY_LAZY_BOOT__ = function(ctx, forceReplay = false) {
         const audio = new Audio(src);
         audio.volume = 0.92;
         window.__AGY_BOOT_AUDIO__ = audio;
-        audio.play().catch(() => {});
+        const cleanup = () => {
+          if (window.__AGY_BOOT_AUDIO__ === audio) {
+            try {
+              audio.removeAttribute('src');
+              audio.load();
+            } catch (e) {}
+            window.__AGY_BOOT_AUDIO__ = null;
+          }
+        };
+        audio.addEventListener('ended', cleanup, { once: true });
+        audio.addEventListener('error', cleanup, { once: true });
+        audio.play().catch(cleanup);
       } catch (e) {}
     }
 
@@ -442,7 +458,7 @@ window.__AGY_LAZY_BOOT__ = function(ctx, forceReplay = false) {
           const val = Math.floor(Math.random() * 0xffff).toString(16).toUpperCase().padStart(4, '0');
           lines.push(`0x${val} :: READ`);
         }
-        hexColumn.innerHTML = lines.join('<br>');
+        hexColumn.textContent = lines.join('\n');
       };
       gen();
       window.__AGY_BOOT_HEX__ = setInterval(gen, 110);
@@ -505,10 +521,16 @@ window.__AGY_LAZY_BOOT__ = function(ctx, forceReplay = false) {
       startHexStream(false);
       window.__AGY_BOOT_FINISHED__ = true;
       if (instant) {
-        stopBootAudio();
-        overlay.classList.add('done', 'instant');
+        teardownBootOverlay();
         scheduleRevealWhenReady(false);
         return;
+      }
+      if (typeof closeBootAudioContext === 'function') {
+        closeBootAudioContext();
+      }
+      if (window.__AGY_BOOT_KEYDOWN__) {
+        window.removeEventListener('keydown', window.__AGY_BOOT_KEYDOWN__, true);
+        window.__AGY_BOOT_KEYDOWN__ = null;
       }
       flashCurtain.classList.remove('burst');
       void flashCurtain.offsetWidth;
@@ -518,8 +540,10 @@ window.__AGY_LAZY_BOOT__ = function(ctx, forceReplay = false) {
           overlay.classList.add('done');
           scheduleRevealWhenReady(false);
           window.__AGY_BOOT_TIMERS__.push(setTimeout(() => {
-            overlay.style.display = 'none';
-          }, 700));
+            overlay.remove();
+            flashCurtain.remove();
+            bootStyle.remove();
+          }, 850));
         }, 340)
       );
     }

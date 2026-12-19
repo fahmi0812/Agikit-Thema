@@ -2,18 +2,18 @@
 //! Serves `/assets/*` and `/user_media/*` with 64 KiB streaming + HTTP `Range` (206),
 //! plus `/user_media_list`, `/upload` (64 KiB streaming MD5 dedup), and `/delete_media`.
 
-use crate::config::{read_config, save_config_merge};
+use crate::config::{read_config, update_config_if_changed};
 use crate::md5::{md5_file_streaming, Md5};
 use crate::paths::AppPaths;
 use crate::sys::trim_working_set;
 use crate::Result;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,8 +21,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_JSON_BODY: usize = 64 * 1024;
 const STREAM_CHUNK: usize = 64 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 32;
 
 pub type Md5Cache = Arc<Mutex<HashMap<String, (u64, u64, String)>>>;
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub struct MediaServer {
     port: u16,
@@ -42,22 +51,34 @@ impl MediaServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
+        let active_conns = Arc::new(AtomicUsize::new(0));
         let handle = thread::Builder::new()
             .name("agy-media-http".into())
             .stack_size(256 * 1024)
             .spawn(move || {
                 loop {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((mut stream, _)) => {
                             if flag.load(Ordering::Relaxed) {
                                 break;
                             }
+                            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_CONCURRENT_CONNS {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                                );
+                                continue;
+                            }
+                            let guard = ConnGuard(Arc::clone(&active_conns));
                             let p = Arc::clone(&paths);
                             let c = Arc::clone(&md5_cache);
                             let _ = thread::Builder::new()
                                 .name("agy-media-req".into())
                                 .stack_size(256 * 1024)
                                 .spawn(move || {
+                                    let _guard = guard;
                                     let _ = handle_connection(stream, &p, &c);
                                 });
                         }
@@ -278,35 +299,76 @@ pub fn scan_user_media(paths: &AppPaths, md5_cache: &Md5Cache) -> Value {
         return json!({ "images": images, "videos": videos, "audios": audios });
     };
 
-    let mut by_hash: HashMap<String, (ScannedItem, bool)> = HashMap::new();
+    struct RawMediaEntry {
+        path: PathBuf,
+        file_name: String,
+        kind: &'static str,
+        size: u64,
+        mtime: u64,
+    }
+
+    let mut raw_entries = Vec::new();
+    let mut size_counts: HashMap<u64, usize> = HashMap::new();
     for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_file() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
             continue;
         }
         let file_name = entry.file_name().to_string_lossy().into_owned();
         let Some(kind) = get_media_kind(&file_name) else {
             continue;
         };
-        let full_path = entry.path();
-        let Ok(meta) = fs::metadata(&full_path) else {
-            continue;
-        };
         let size = meta.len();
         let mtime = modified_ms(&meta);
-        let Ok(md5) = cached_file_md5(&full_path, size, mtime, md5_cache) else {
-            continue;
-        };
-        let item = ScannedItem {
-            url: format!("user_media/{}", percent_encode_component(&file_name)),
-            name: strip_media_timestamp(&file_name),
-            file_name: file_name.clone(),
+        *size_counts.entry(size).or_insert(0) += 1;
+        raw_entries.push(RawMediaEntry {
+            path: entry.path(),
+            file_name,
             kind,
             size,
-            added_at: mtime,
+            mtime,
+        });
+    }
+
+    let push_item = |item: ScannedItem,
+                     images: &mut Vec<(u64, Value)>,
+                     videos: &mut Vec<(u64, Value)>,
+                     audios: &mut Vec<(u64, Value)>| {
+        let val = json!({
+            "url": item.url,
+            "fileName": item.file_name,
+            "name": item.name,
+            "kind": item.kind,
+            "size": item.size,
+            "addedAt": item.added_at,
+        });
+        match item.kind {
+            "image" => images.push((item.added_at, val)),
+            "video" => videos.push((item.added_at, val)),
+            _ => audios.push((item.added_at, val)),
+        }
+    };
+
+    let mut by_hash: HashMap<String, (ScannedItem, bool)> = HashMap::new();
+    for e in raw_entries {
+        let item = ScannedItem {
+            url: format!("user_media/{}", percent_encode_component(&e.file_name)),
+            name: strip_media_timestamp(&e.file_name),
+            file_name: e.file_name.clone(),
+            kind: e.kind,
+            size: e.size,
+            added_at: e.mtime,
+        };
+        if size_counts.get(&e.size).copied().unwrap_or(0) == 1 {
+            push_item(item, &mut images, &mut videos, &mut audios);
+            continue;
+        }
+
+        let Ok(md5) = cached_file_md5(&e.path, e.size, e.mtime, md5_cache) else {
+            continue;
         };
         let is_active =
-            file_name == active_wp || file_name == active_vid || file_name == active_voice;
+            e.file_name == active_wp || e.file_name == active_vid || e.file_name == active_voice;
         match by_hash.get_mut(&md5) {
             None => {
                 by_hash.insert(md5, (item, is_active));
@@ -323,24 +385,12 @@ pub fn scan_user_media(paths: &AppPaths, md5_cache: &Md5Cache) -> Value {
     }
 
     for (_, (item, _)) in by_hash {
-        let val = json!({
-            "url": item.url,
-            "fileName": item.file_name,
-            "name": item.name,
-            "kind": item.kind,
-            "size": item.size,
-            "addedAt": item.added_at,
-        });
-        match item.kind {
-            "image" => images.push((item.added_at, val)),
-            "video" => videos.push((item.added_at, val)),
-            _ => audios.push((item.added_at, val)),
-        }
+        push_item(item, &mut images, &mut videos, &mut audios);
     }
 
-    images.sort_by(|a, b| b.0.cmp(&a.0));
-    videos.sort_by(|a, b| b.0.cmp(&a.0));
-    audios.sort_by(|a, b| b.0.cmp(&a.0));
+    images.sort_by_key(|a| std::cmp::Reverse(a.0));
+    videos.sort_by_key(|a| std::cmp::Reverse(a.0));
+    audios.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     json!({
         "images": images.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
@@ -350,7 +400,25 @@ pub fn scan_user_media(paths: &AppPaths, md5_cache: &Md5Cache) -> Value {
 }
 
 fn cors_headers() -> &'static str {
-    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range\r\nConnection: close\r\n"
+    "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Range, If-None-Match\r\nConnection: close\r\n"
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
+    for raw_part in if_none_match.split(',') {
+        let token = raw_part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token == "*" {
+            return true;
+        }
+        let candidate = token.strip_prefix("W/").unwrap_or(token);
+        if candidate == target {
+            return true;
+        }
+    }
+    false
 }
 
 fn send_json(stream: &mut TcpStream, status: &str, value: &Value) -> Result<()> {
@@ -739,28 +807,57 @@ fn handle_delete_media(
         if let Some(resolved) = resolve_safe_subpath(&paths.user_media_dir, &file_name) {
             if let Ok(target_meta) = fs::metadata(&resolved) {
                 let target_size = target_meta.len();
-                let target_md5 = cached_file_md5(&resolved, target_size, modified_ms(&target_meta), md5_cache).ok();
+                let target_mtime = modified_ms(&target_meta);
+                let mut target_md5: Option<Option<String>> = None;
+                let mut to_delete: Vec<(PathBuf, String)> = Vec::new();
+                let mut resolved_scheduled = false;
+
                 if let Ok(entries) = fs::read_dir(&paths.user_media_dir) {
                     for entry in entries.flatten() {
-                        let Ok(ft) = entry.file_type() else { continue };
-                        if !ft.is_file() {
+                        let Ok(c_meta) = entry.metadata() else { continue };
+                        if !c_meta.is_file() {
                             continue;
                         }
                         let candidate = entry.path();
-                        let Ok(c_meta) = fs::metadata(&candidate) else { continue };
                         let same_file = fs::canonicalize(&candidate).ok().as_ref() == Some(&resolved);
-                        let same_md5 = target_md5.as_ref().is_some_and(|t_md5| {
-                            c_meta.len() == target_size
-                                && cached_file_md5(&candidate, c_meta.len(), modified_ms(&c_meta), md5_cache)
-                                    .ok()
-                                    .as_ref()
+                        if same_file {
+                            resolved_scheduled = true;
+                            to_delete.push((
+                                candidate,
+                                entry.file_name().to_string_lossy().into_owned(),
+                            ));
+                        } else if c_meta.len() == target_size {
+                            let expected = target_md5.get_or_insert_with(|| {
+                                cached_file_md5(&resolved, target_size, target_mtime, md5_cache).ok()
+                            });
+                            let same_md5 = expected.as_ref().is_some_and(|t_md5| {
+                                cached_file_md5(
+                                    &candidate,
+                                    c_meta.len(),
+                                    modified_ms(&c_meta),
+                                    md5_cache,
+                                )
+                                .ok()
+                                .as_ref()
                                     == Some(t_md5)
-                        });
-                        if same_file || same_md5 {
-                            if fs::remove_file(&candidate).is_ok() {
-                                deleted_files.push(entry.file_name().to_string_lossy().into_owned());
+                            });
+                            if same_md5 {
+                                to_delete.push((
+                                    candidate,
+                                    entry.file_name().to_string_lossy().into_owned(),
+                                ));
                             }
                         }
+                    }
+                }
+
+                if !resolved_scheduled {
+                    to_delete.push((resolved, file_name.clone()));
+                }
+
+                for (del_path, del_name) in to_delete {
+                    if fs::remove_file(&del_path).is_ok() {
+                        deleted_files.push(del_name);
                     }
                 }
             }
@@ -770,34 +867,34 @@ fn handle_delete_media(
     let mut deleted_set: HashSet<String> = deleted_files.iter().cloned().collect();
     deleted_set.insert(file_name);
 
-    let cfg = read_config(&paths.config_json);
-    let mut patch = Map::new();
-    if let Some(v) = cfg.get("customWp").and_then(Value::as_str) {
-        if deleted_set.contains(&normalize_user_media_file_name(v)) {
-            patch.insert("customWp".into(), Value::String(String::new()));
+    let _ = update_config_if_changed(&paths.config_json, |cfg| {
+        let mut dirty = false;
+        if let Some(v) = cfg.get("customWp").and_then(Value::as_str) {
+            if deleted_set.contains(&normalize_user_media_file_name(v)) {
+                cfg.insert("customWp".into(), Value::String(String::new()));
+                dirty = true;
+            }
         }
-    }
-    if let Some(v) = cfg.get("customVideo").and_then(Value::as_str) {
-        if deleted_set.contains(&normalize_user_media_file_name(v)) {
-            patch.insert("customVideo".into(), Value::String(String::new()));
+        if let Some(v) = cfg.get("customVideo").and_then(Value::as_str) {
+            if deleted_set.contains(&normalize_user_media_file_name(v)) {
+                cfg.insert("customVideo".into(), Value::String(String::new()));
+                dirty = true;
+            }
         }
-    }
-    for arr_key in ["savedImages", "savedVideos", "taskVoices"] {
-        if let Some(Value::Array(arr)) = cfg.get(arr_key) {
-            let filtered: Vec<Value> = arr
-                .iter()
-                .filter(|it| {
+        for arr_key in ["savedImages", "savedVideos", "taskVoices"] {
+            if let Some(Value::Array(arr)) = cfg.get_mut(arr_key) {
+                let before = arr.len();
+                arr.retain(|it| {
                     let u = it.get("url").and_then(Value::as_str).unwrap_or("");
                     !deleted_set.contains(&normalize_user_media_file_name(u))
-                })
-                .cloned()
-                .collect();
-            patch.insert(arr_key.into(), Value::Array(filtered));
+                });
+                if arr.len() != before {
+                    dirty = true;
+                }
+            }
         }
-    }
-    if !patch.is_empty() {
-        let _ = save_config_merge(&paths.config_json, &patch);
-    }
+        dirty
+    });
 
     let media = scan_user_media(paths, md5_cache);
     send_json(
@@ -811,10 +908,25 @@ fn serve_file(
     stream: &mut TcpStream,
     file_path: &Path,
     range_hdr: Option<&str>,
+    if_none_match: Option<&str>,
+    cache_control: &str,
     head_only: bool,
 ) -> Result<()> {
+    let meta = fs::metadata(file_path)?;
+    let size = meta.len();
+    let mtime = modified_ms(&meta);
+    let etag = format!("\"{size:x}-{mtime:x}\"");
+
+    if range_hdr.is_none() && if_none_match.is_some_and(|h| etag_matches(h, &etag)) {
+        let hdr = format!(
+            "HTTP/1.1 304 Not Modified\r\n{}ETag: {etag}\r\nCache-Control: {cache_control}\r\n\r\n",
+            cors_headers()
+        );
+        stream.write_all(hdr.as_bytes())?;
+        return Ok(());
+    }
+
     let mut file = File::open(file_path)?;
-    let size = file.metadata()?.len();
     let mime = mime_for_path(file_path);
 
     if let Some(range_val) = range_hdr {
@@ -859,7 +971,7 @@ fn serve_file(
 
             let len = end - start + 1;
             let hdr = format!(
-                "HTTP/1.1 206 Partial Content\r\n{}Content-Range: bytes {start}-{end}/{size}\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=86400\r\nContent-Length: {len}\r\nContent-Type: {mime}\r\n\r\n",
+                "HTTP/1.1 206 Partial Content\r\n{}Content-Range: bytes {start}-{end}/{size}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nCache-Control: {cache_control}\r\nContent-Length: {len}\r\nContent-Type: {mime}\r\n\r\n",
                 cors_headers()
             );
             stream.write_all(hdr.as_bytes())?;
@@ -872,7 +984,7 @@ fn serve_file(
     }
 
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\n{}Accept-Ranges: bytes\r\nCache-Control: public, max-age=86400\r\nContent-Length: {size}\r\nContent-Type: {mime}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n{}Accept-Ranges: bytes\r\nETag: {etag}\r\nCache-Control: {cache_control}\r\nContent-Length: {size}\r\nContent-Type: {mime}\r\n\r\n",
         cors_headers()
     );
     stream.write_all(hdr.as_bytes())?;
@@ -883,11 +995,10 @@ fn serve_file(
 }
 
 fn stream_copy_exact(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> Result<()> {
-    let mut reader = BufReader::with_capacity(STREAM_CHUNK, file);
     let mut buf = vec![0u8; STREAM_CHUNK];
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
-        let n = reader.read(&mut buf[..want])?;
+        let n = file.read(&mut buf[..want])?;
         if n == 0 {
             break;
         }
@@ -930,6 +1041,7 @@ fn handle_connection(mut stream: TcpStream, paths: &AppPaths, md5_cache: &Md5Cac
     let mut content_length: Option<u64> = None;
     let mut is_chunked = false;
     let mut range_hdr: Option<String> = None;
+    let mut if_none_match: Option<String> = None;
 
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -943,6 +1055,14 @@ fn handle_connection(mut stream: TcpStream, paths: &AppPaths, md5_cache: &Md5Cac
                 is_chunked = true;
             } else if key.eq_ignore_ascii_case("range") {
                 range_hdr = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("if-none-match") {
+                match &mut if_none_match {
+                    Some(existing) => {
+                        existing.push_str(", ");
+                        existing.push_str(val);
+                    }
+                    None => if_none_match = Some(val.to_string()),
+                }
             }
         }
     }
@@ -990,23 +1110,49 @@ fn handle_connection(mut stream: TcpStream, paths: &AppPaths, md5_cache: &Md5Cac
 
     if method == "GET" || method == "HEAD" {
         let head_only = method == "HEAD";
-        let resolved = if let Some(rel) = pathname.strip_prefix("/assets/") {
-            resolve_safe_subpath(&paths.themes_assets_dir, rel)
+        let (resolved, cache_control) = if let Some(rel) = pathname.strip_prefix("/assets/") {
+            (
+                resolve_safe_subpath(&paths.themes_assets_dir, rel),
+                "public, max-age=86400",
+            )
         } else if let Some(rel) = pathname.strip_prefix("/user_media/") {
-            resolve_safe_subpath(&paths.user_media_dir, rel)
+            (
+                resolve_safe_subpath(&paths.user_media_dir, rel),
+                "public, max-age=86400",
+            )
         } else if let Some(rel) = pathname.strip_prefix("/engine/") {
             if matches!(rel, "studio.js" | "boot.js" | "reveal.js") {
-                resolve_safe_subpath(&paths.dist_dir, rel)
-                    .or_else(|| resolve_safe_subpath(&paths.root.join("engine"), rel))
+                if let Some(dist_path) = resolve_safe_subpath(&paths.dist_dir, rel) {
+                    let has_version = parse_query_param(query, "v")
+                        .is_some_and(|v| !v.is_empty() && v != "dev");
+                    let cc = if has_version {
+                        "public, max-age=31536000, immutable"
+                    } else {
+                        "public, max-age=86400"
+                    };
+                    (Some(dist_path), cc)
+                } else {
+                    (
+                        resolve_safe_subpath(&paths.root.join("engine"), rel),
+                        "public, max-age=86400",
+                    )
+                }
             } else {
-                None
+                (None, "public, max-age=86400")
             }
         } else {
-            None
+            (None, "public, max-age=86400")
         };
 
         if let Some(file_path) = resolved {
-            return serve_file(&mut stream, &file_path, range_hdr.as_deref(), head_only);
+            return serve_file(
+                &mut stream,
+                &file_path,
+                range_hdr.as_deref(),
+                if_none_match.as_deref(),
+                cache_control,
+                head_only,
+            );
         }
     }
 
@@ -1016,6 +1162,8 @@ fn handle_connection(mut stream: TcpStream, paths: &AppPaths, md5_cache: &Md5Cac
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::save_config_merge;
+    use serde_json::Map;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn http_raw(port: u16, req_bytes: &[u8]) -> (u16, String, Vec<u8>) {
@@ -1156,6 +1304,289 @@ mod tests {
         assert_eq!(j_del["media"]["videos"].as_array().unwrap().len(), 0);
         let cfg_after = read_config(&paths.config_json);
         assert_eq!(cfg_after.get("customVideo"), Some(&Value::String(String::new())));
+
+        srv.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn header_value<'a>(hdr: &'a str, name: &str) -> Option<&'a str> {
+        hdr.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    #[test]
+    fn etag_matches_rfc9110_variants() {
+        let etag = "\"10-abc123\"";
+        assert!(etag_matches("*", etag));
+        assert!(etag_matches(" * ", etag));
+        assert!(etag_matches("\"10-abc123\"", etag));
+        assert!(etag_matches("W/\"10-abc123\"", etag));
+        assert!(etag_matches("\"0-0\", W/\"10-abc123\", \"ff-ee\"", etag));
+        assert!(!etag_matches("\"0-0\", \"ff-ee\"", etag));
+        assert!(!etag_matches("", etag));
+        assert!(!etag_matches("w/\"10-abc123\"", etag));
+    }
+
+    #[test]
+    fn etag_304_cors_and_range_bypass() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("agy_media_etag_{stamp}"));
+        let assets = root.join("themes").join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("clip.mp4"), b"0123456789ABCDEF").unwrap();
+
+        let paths = Arc::new(AppPaths::discover(Some(&root)));
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let mut srv = MediaServer::start(paths, cache, 0).unwrap();
+        let port = srv.port();
+
+        let (st_ok, hdr_ok, body_ok) = http_raw(
+            port,
+            format!("GET /assets/clip.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(st_ok, 200);
+        assert_eq!(body_ok, b"0123456789ABCDEF");
+        let etag = header_value(&hdr_ok, "ETag").expect("ETag header present").to_string();
+
+        // Matching If-None-Match without Range -> 304 Not Modified, CORS + ETag, NO Content-Length, empty body
+        let (st_304, hdr_304, body_304) = http_raw(
+            port,
+            format!(
+                "GET /assets/clip.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st_304, 304);
+        assert!(body_304.is_empty());
+        assert_eq!(header_value(&hdr_304, "ETag"), Some(etag.as_str()));
+        assert_eq!(header_value(&hdr_304, "Access-Control-Allow-Origin"), Some("*"));
+        assert!(header_value(&hdr_304, "Access-Control-Allow-Headers")
+            .unwrap_or("")
+            .contains("If-None-Match"));
+        assert_eq!(header_value(&hdr_304, "Content-Length"), None);
+
+        // Weak ETag match also yields 304
+        let (st_weak, _, body_weak) = http_raw(
+            port,
+            format!(
+                "GET /assets/clip.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nIf-None-Match: W/{etag}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st_weak, 304);
+        assert!(body_weak.is_empty());
+
+        // If-None-Match + Range bypasses 304 and serves 206 Partial Content with ETag
+        let (st_206, hdr_206, body_206) = http_raw(
+            port,
+            format!(
+                "GET /assets/clip.mp4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nIf-None-Match: {etag}\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st_206, 206);
+        assert_eq!(header_value(&hdr_206, "ETag"), Some(etag.as_str()));
+        assert_eq!(body_206, b"0123");
+
+        srv.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_immutable_only_for_dist_non_dev_version() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("agy_media_cc_{stamp}"));
+        let engine_dir = root.join("engine");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::write(engine_dir.join("studio.js"), b"/* engine fallback */").unwrap();
+
+        let paths = Arc::new(AppPaths::discover(Some(&root)));
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let mut srv = MediaServer::start(paths, cache, 0).unwrap();
+        let port = srv.port();
+
+        // Fallback engine/ with ?v=12345678 must NOT be immutable
+        let (st_fb, hdr_fb, _) = http_raw(
+            port,
+            format!(
+                "GET /engine/studio.js?v=12345678 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st_fb, 200);
+        assert_eq!(
+            header_value(&hdr_fb, "Cache-Control"),
+            Some("public, max-age=86400")
+        );
+
+        // Now create dist/studio.js
+        let dist_dir = root.join("dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+        fs::write(dist_dir.join("studio.js"), b"/* dist bundle */").unwrap();
+
+        // dist/ + ?v=12345678 -> immutable
+        let (st_imm, hdr_imm, _) = http_raw(
+            port,
+            format!(
+                "GET /engine/studio.js?v=12345678 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(st_imm, 200);
+        assert_eq!(
+            header_value(&hdr_imm, "Cache-Control"),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // dist/ + ?v=dev, ?v=, and no v -> max-age=86400
+        for path in [
+            "/engine/studio.js?v=dev",
+            "/engine/studio.js?v=",
+            "/engine/studio.js",
+        ] {
+            let (st, hdr, _) = http_raw(
+                port,
+                format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            assert_eq!(st, 200);
+            assert_eq!(
+                header_value(&hdr, "Cache-Control"),
+                Some("public, max-age=86400"),
+                "Unexpected Cache-Control for {path}"
+            );
+        }
+
+        srv.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_user_media_skips_md5_for_unique_sizes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("agy_media_scan_{stamp}"));
+        let um = root.join("themes").join("user_media");
+        fs::create_dir_all(&um).unwrap();
+        fs::write(um.join("a.png"), b"0123456789").unwrap(); // 10 bytes
+        fs::write(um.join("b.mp4"), b"01234567890123456789").unwrap(); // 20 bytes
+        fs::write(um.join("c.mp3"), b"012345678901234567890123456789").unwrap(); // 30 bytes
+
+        let paths = AppPaths::discover(Some(&root));
+        let cache: Md5Cache = Arc::new(Mutex::new(HashMap::new()));
+        let res = scan_user_media(&paths, &cache);
+        assert_eq!(res["images"].as_array().unwrap().len(), 1);
+        assert_eq!(res["videos"].as_array().unwrap().len(), 1);
+        assert_eq!(res["audios"].as_array().unwrap().len(), 1);
+        assert!(
+            cache.lock().unwrap().is_empty(),
+            "MD5 cache must remain empty when all media files have unique sizes"
+        );
+
+        // Add duplicate content and same-size different content
+        fs::write(um.join("a_dup.png"), b"0123456789").unwrap(); // 10 bytes (duplicate)
+        fs::write(um.join("a_diff.png"), b"ABCDEFGHIJ").unwrap(); // 10 bytes (distinct)
+        let res2 = scan_user_media(&paths, &cache);
+        assert_eq!(res2["images"].as_array().unwrap().len(), 2);
+        assert_eq!(res2["videos"].as_array().unwrap().len(), 1);
+        assert_eq!(res2["audios"].as_array().unwrap().len(), 1);
+        // Only the 3 colliding 10-byte files should be hashed
+        assert_eq!(cache.lock().unwrap().len(), 3);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handle_delete_media_lazy_md5_and_duplicate_removal() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("agy_media_del_{stamp}"));
+        let um = root.join("themes").join("user_media");
+        fs::create_dir_all(&um).unwrap();
+
+        let paths = Arc::new(AppPaths::discover(Some(&root)));
+        let cache: Md5Cache = Arc::new(Mutex::new(HashMap::new()));
+        let mut srv = MediaServer::start(Arc::clone(&paths), Arc::clone(&cache), 0).unwrap();
+        let port = srv.port();
+
+        // Case 1: Unique-size file deletion must NOT trigger MD5 calculation
+        fs::write(um.join("unique.png"), b"UNIQUE_1111").unwrap(); // 11 bytes
+        fs::write(um.join("keep.png"), b"KEEP_DIFFERENT_SIZE_22222").unwrap(); // 25 bytes
+        let body1 = serde_json::to_vec(&json!({ "url": "user_media/unique.png" })).unwrap();
+        let req1 = [
+            format!(
+                "POST /delete_media HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body1.len()
+            )
+            .into_bytes(),
+            body1,
+        ]
+        .concat();
+        let (st1, _, _) = http_raw(port, &req1);
+        assert_eq!(st1, 200);
+        assert!(!um.join("unique.png").exists());
+        assert!(um.join("keep.png").exists());
+        assert!(
+            !paths.config_json.exists(),
+            "delete_media must not create an empty theme_config.json when no keys changed"
+        );
+        assert!(
+            cache.lock().unwrap().is_empty(),
+            "Unique-size delete must perform 0 MD5 hashes"
+        );
+
+        // Case 2: Duplicate-size files: target + duplicate removed without NotFound race, distinct same-size kept
+        fs::write(um.join("orig.png"), b"SAME_CONTENT_1234").unwrap(); // 17 bytes
+        fs::write(um.join("dup.png"), b"SAME_CONTENT_1234").unwrap(); // 17 bytes
+        fs::write(um.join("diff.png"), b"DIFF_CONTENT_9876").unwrap(); // 17 bytes
+        let mut patch = Map::new();
+        patch.insert("customWp".into(), Value::String("user_media/orig.png".into()));
+        patch.insert(
+            "savedImages".into(),
+            json!([
+                { "url": "user_media/orig.png" },
+                { "url": "user_media/diff.png" }
+            ]),
+        );
+        save_config_merge(&paths.config_json, &patch).unwrap();
+
+        let body2 = serde_json::to_vec(&json!({ "url": "user_media/orig.png" })).unwrap();
+        let req2 = [
+            format!(
+                "POST /delete_media HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body2.len()
+            )
+            .into_bytes(),
+            body2,
+        ]
+        .concat();
+        let (st2, _, b2) = http_raw(port, &req2);
+        assert_eq!(st2, 200);
+        let j2: Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["ok"], true);
+        let deleted = j2["deleted"].as_array().unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert!(!um.join("orig.png").exists());
+        assert!(!um.join("dup.png").exists());
+        assert!(um.join("diff.png").exists());
+
+        let cfg_after = read_config(&paths.config_json);
+        assert_eq!(cfg_after.get("customWp"), Some(&Value::String(String::new())));
+        let saved = cfg_after["savedImages"].as_array().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["url"], "user_media/diff.png");
 
         srv.stop();
         let _ = fs::remove_dir_all(&root);

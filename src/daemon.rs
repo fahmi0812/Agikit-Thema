@@ -28,9 +28,37 @@ pub struct DaemonOptions {
 }
 
 enum SessionCmd {
-    Reinject,
+    Reinject(Arc<String>),
     SyncConfig(String),
     Close,
+}
+
+fn build_cdp_raw_json_field_msg(
+    id: u64,
+    method: &str,
+    field_name: &str,
+    escaped_json_str: &str,
+    extra_fields: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let extra_len = if extra_fields.is_empty() {
+        0
+    } else {
+        1 + extra_fields.len()
+    };
+    let mut out = String::with_capacity(
+        48 + method.len() + field_name.len() + escaped_json_str.len() + extra_len,
+    );
+    let _ = write!(
+        out,
+        r#"{{"id":{id},"method":"{method}","params":{{"{field_name}":{escaped_json_str}"#
+    );
+    if !extra_fields.is_empty() {
+        out.push(',');
+        out.push_str(extra_fields);
+    }
+    out.push_str("}}");
+    out
 }
 
 type SessionMap = Arc<Mutex<HashMap<String, Sender<SessionCmd>>>>;
@@ -235,12 +263,19 @@ fn run_session_loop(
     let inject_full = |ws: &mut WsClient,
                        next_id: &mut u64,
                        doc_script_id: &mut Option<String>,
-                       pending_doc_script_call_id: &mut Option<u64>|
+                       pending_doc_script_call_id: &mut Option<u64>,
+                       prebaked: Option<&str>|
      -> Result<()> {
-        let Some(src) =
-            build_injected_source(paths, md5_cache, media_port, missing_logged, echo_stdout)
-        else {
-            return Ok(());
+        let escaped_src = match prebaked {
+            Some(s) => serde_json::to_string(s)?,
+            None => {
+                let Some(src) =
+                    build_injected_source(paths, md5_cache, media_port, missing_logged, echo_stdout)
+                else {
+                    return Ok(());
+                };
+                serde_json::to_string(&src)?
+            }
         };
         if let Some(old_id) = doc_script_id.take() {
             let _ = send_cdp(
@@ -250,21 +285,31 @@ fn run_session_loop(
                 json!({ "identifier": old_id }),
             );
         }
-        let reg_id = send_cdp(
-            ws,
-            next_id,
+        let reg_id = *next_id;
+        *next_id += 1;
+        let reg_msg = build_cdp_raw_json_field_msg(
+            reg_id,
             "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": &src }),
-        )?;
+            "source",
+            &escaped_src,
+            "",
+        );
+        ws.send_text(&reg_msg)?;
         *pending_doc_script_call_id = Some(reg_id);
+        drop(reg_msg);
 
-        send_cdp(
-            ws,
-            next_id,
+        let eval_id = *next_id;
+        *next_id += 1;
+        let eval_msg = build_cdp_raw_json_field_msg(
+            eval_id,
             "Runtime.evaluate",
-            json!({ "expression": &src, "awaitPromise": false }),
-        )?;
-        drop(src);
+            "expression",
+            &escaped_src,
+            "\"awaitPromise\":false",
+        );
+        ws.send_text(&eval_msg)?;
+        drop(eval_msg);
+        drop(escaped_src);
         trim_working_set();
         Ok(())
     };
@@ -292,6 +337,7 @@ fn run_session_loop(
         &mut next_id,
         &mut doc_script_id,
         &mut pending_doc_script_call_id,
+        None,
     ) {
         append_log(
             &paths.log_file,
@@ -310,12 +356,13 @@ fn run_session_loop(
     while !SHUTDOWN.load(Ordering::Relaxed) {
         loop {
             match rx.try_recv() {
-                Ok(SessionCmd::Reinject) => {
+                Ok(SessionCmd::Reinject(arc_src)) => {
                     if inject_full(
                         &mut ws,
                         &mut next_id,
                         &mut doc_script_id,
                         &mut pending_doc_script_call_id,
+                        Some(&arc_src),
                     )
                     .is_err()
                     {
@@ -386,7 +433,6 @@ fn run_session_loop(
                                             }
                                         }
                                     }
-                                    trim_working_set();
                                 }
                                 Err(e) => append_log(
                                     &paths.log_file,
@@ -414,6 +460,7 @@ fn run_session_loop(
                             &mut next_id,
                             &mut doc_script_id,
                             &mut pending_doc_script_call_id,
+                            None,
                         )
                         .is_err()
                     {
@@ -537,9 +584,21 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
                     "Detected dist/theme_payload.js update; hot-reloading attached pages.",
                     opts.echo_stdout,
                 );
-                let map = sessions.lock().unwrap();
-                for tx in map.values() {
-                    let _ = tx.send(SessionCmd::Reinject);
+                let has_sessions = !sessions.lock().unwrap().is_empty();
+                if has_sessions {
+                    if let Some(src) = build_injected_source(
+                        &paths,
+                        &md5_cache,
+                        media_port,
+                        &missing_logged,
+                        opts.echo_stdout,
+                    ) {
+                        let arc_src = Arc::new(src);
+                        let map = sessions.lock().unwrap();
+                        for tx in map.values() {
+                            let _ = tx.send(SessionCmd::Reinject(Arc::clone(&arc_src)));
+                        }
+                    }
                 }
             }
         }
@@ -597,4 +656,42 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     close_all_sessions(&sessions);
     media_srv.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_cdp_raw_json_field_msg_produces_valid_json() {
+        let js_src = "window.__AGY__ = \"quote\\\\slash\\nline2\";\nconsole.log('ok\t✓');";
+        let escaped = serde_json::to_string(js_src).unwrap();
+
+        let msg_no_extra = build_cdp_raw_json_field_msg(
+            7,
+            "Page.addScriptToEvaluateOnNewDocument",
+            "source",
+            &escaped,
+            "",
+        );
+        let parsed1: Value = serde_json::from_str(&msg_no_extra).unwrap();
+        assert_eq!(parsed1["id"], 7);
+        assert_eq!(parsed1["method"], "Page.addScriptToEvaluateOnNewDocument");
+        assert_eq!(parsed1["params"]["source"], js_src);
+        assert_eq!(parsed1["params"].as_object().unwrap().len(), 1);
+
+        let msg_with_extra = build_cdp_raw_json_field_msg(
+            8,
+            "Runtime.evaluate",
+            "expression",
+            &escaped,
+            "\"awaitPromise\":false",
+        );
+        let parsed2: Value = serde_json::from_str(&msg_with_extra).unwrap();
+        assert_eq!(parsed2["id"], 8);
+        assert_eq!(parsed2["method"], "Runtime.evaluate");
+        assert_eq!(parsed2["params"]["expression"], js_src);
+        assert_eq!(parsed2["params"]["awaitPromise"], false);
+        assert_eq!(parsed2["params"].as_object().unwrap().len(), 2);
+    }
 }
