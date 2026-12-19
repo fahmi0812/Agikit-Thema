@@ -29,20 +29,20 @@ if errorlevel 1 (
 :menu
 cls
 echo ============================================================================
-echo   Antigravity Custom Theme Engine — Tawa Rust Edition
+echo   Antigravity Custom Theme Engine - Tawa Rust Edition
 echo ============================================================================
-echo   [1] Cai dat ^& chay ngam tu dong (install - Task Scheduler + Daemon)
-echo   [2] Bien dich lai payload Lazy HTTP (build)
-echo   [3] Kiem tra trang thai daemon ^& RAM thuc te (status)
-echo   [4] Kiem tra live CDP tren Antigravity (verify)
-echo   [5] Xem danh sach preset theme (themes)
-echo   [6] Bat che do dev tu rebuild khi sua theme (install --watch-themes)
-echo   [7] Tat daemon ngam (stop)
-echo   [8] Go cai dat sach se (uninstall)
-echo   [9] Bien dich lai Rust Release (cargo build --release)
-echo   [0] Thoat
+echo   [1] Install ^& start background daemon (Task Scheduler + Daemon)
+echo   [2] Rebuild Lazy HTTP payload (build)
+echo   [3] Check daemon status ^& live RAM usage (status)
+echo   [4] Run live CDP verification on Antigravity (verify)
+echo   [5] List built-in theme presets (themes)
+echo   [6] Enable dev watch mode for theme auto-rebuild (install --watch-themes)
+echo   [7] Stop background daemon (stop)
+echo   [8] Clean uninstall (uninstall)
+echo   [9] Rebuild Rust release binaries from source (cargo build --release)
+echo   [0] Exit
 echo ============================================================================
-set /p "CHOICE=Chon tac vu [0-9]: "
+set /p "CHOICE=Select an option [0-9]: "
 
 if "%CHOICE%"=="1" goto do_install
 if "%CHOICE%"=="2" goto do_build
@@ -55,7 +55,7 @@ if "%CHOICE%"=="8" goto do_uninstall
 if "%CHOICE%"=="9" goto do_rebuild_rust
 if "%CHOICE%"=="0" goto do_exit
 
-echo [!] Lua chon khong hop le. Vui long nhap so tu 0 den 9.
+echo [!] Invalid choice. Please enter a number from 0 to 9.
 pause
 goto menu
 
@@ -108,21 +108,11 @@ pause
 goto menu
 
 :do_rebuild_rust
-where cargo >nul 2>&1
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%REPO_ROOT%\scripts\install-win.ps1" -EnsureBinariesOnly -FromSource
 if errorlevel 1 (
-    echo [Loi] Khong tim thay Rust ^(cargo^).
-    pause
-    goto menu
-)
-"%CLI_EXE%" --root "%REPO_ROOT%" stop >nul 2>&1
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Stop-ScheduledTask -TaskName 'AntigravityCustomTheme' -ErrorAction SilentlyContinue" >nul 2>&1
-timeout /t 1 /nobreak >nul
-echo [Build] Dang bien dich ban Release (cargo build --release)...
-cargo build --release
-if errorlevel 1 (
-    echo [Loi] Bien dich that bai!
+    echo [Error] Rust release build failed!
 ) else (
-    echo [OK] Bien dich thanh cong!
+    echo [OK] Rust release binaries built successfully!
 )
 echo.
 pause
@@ -133,16 +123,9 @@ popd >nul 2>&1
 exit /b 0
 
 :ensure_built
-if exist "%CLI_EXE%" if exist "%DAEMON_EXE%" exit /b 0
-where cargo >nul 2>&1
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%REPO_ROOT%\scripts\install-win.ps1" -EnsureBinariesOnly
 if errorlevel 1 (
-    echo [Loi] Chua cai Rust toolchain ^(cargo^).
-    exit /b 1
-)
-echo [Setup] Dang bien dich ban Release lan dau (cargo build --release)...
-cargo build --release
-if errorlevel 1 (
-    echo [Loi] cargo build --release that bai.
+    echo [Error] Failed to prepare Rust release binaries.
     exit /b 1
 )
 exit /b 0

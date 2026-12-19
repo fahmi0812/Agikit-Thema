@@ -12,8 +12,8 @@ Creates and applies custom glassmorphic themes (wallpapers, cohesive palettes, c
 - `themes/themes.json` — Theme presets (colors, wallpaper/video paths, SVG ornaments, glass alpha/saturation defaults).
 - `themes/assets/` — Raster wallpapers (`.webp`/`.png`/`.jpg`), live MP4 videos, SVG stickers/corner flourishes, Boot Starfield & Tawa Voice/Mali fonts.
 - `engine/core.js` — Standalone DOM + CSS injection engine (Zero Live Blur, Zero `:has()`, L-glass layout, split-browser hole cutout, Boot HUD, Sketch Reveal v2, Task Voice, Theme Studio modal).
-- `src/` — Pure-Rust CLI (`agy-theme.exe`) & silent daemon (`agy-theme-daemon.exe`) with integrated Local HTTP Media Server (`127.0.0.1:47821`, streaming `Range 206`, MD5 dedup).
-- `agy-theme.bat`, `scripts/install-win.ps1`, `scripts/install-unix.sh` — Interactive Windows launcher & cross-platform Task Scheduler / LaunchAgent / systemd wrappers.
+- `src/` — Pure-Rust cross-platform CLI (`agy-theme` / `agy-theme.exe`) & silent daemon (`agy-theme-daemon` / `agy-theme-daemon.exe`) with integrated Local HTTP Media Server (`127.0.0.1:47821`, `ETag`/`304`, streaming `Range 206`, MD5 dedup).
+- `agy-theme.bat`, `scripts/install-win.ps1`, `scripts/install-unix.sh` — Interactive Windows launcher & cross-platform Task Scheduler / LaunchAgent / `systemd --user` + `.desktop` wrappers (SHA256-verified prebuilt download with `cargo build --release` fallback).
 - `references/theme-schema.md` — Exact `themes.json` schema, contrast rules, and Antigravity selector notes.
 
 ## Workflow
@@ -30,18 +30,23 @@ Creates and applies custom glassmorphic themes (wallpapers, cohesive palettes, c
    - Save wallpaper under `themes/assets/<slug>.webp` (or `.png`), optional SVG stickers/corners, and optional `userAvatar` / `agentAvatar` files under `themes/assets/`.
    - Add a new entry in `themes/themes.json` referencing `"assets/<filename>"` (keep existing sample presets unless asked to remove them).
    - Never hardcode personal OS paths (`C:\Users\...`, `/Users/...`, `/home/...`) in JSON, JS, Rust, or scripts.
-4. **Ensure binaries & build payload**
-   - Check if `target/release/agy-theme.exe` / `target/release/agy-theme-daemon.exe` (or `agy-theme` / `agy-theme-daemon` on Unix) exist.
-   - **Windows x64 fast path (no Rust needed):** If binaries and `cargo` are missing on Windows x64, download `agy-theme.exe` and `agy-theme-daemon.exe` from `https://github.com/tarsisius-nanda/antigravity-custom-theme-mod/releases/latest/download/` into `target/release/`.
-   - **Building from source:** Run `cargo build --release` (on Windows without MSVC Build Tools, install `rustup` with `--default-toolchain stable-x86_64-pc-windows-gnu`).
-   - Run `.\target\release\agy-theme.exe build` (or `./target/release/agy-theme build` on Unix) and optionally `node --check dist/theme_payload.js` if Node.js is available.
-5. **Run / hot-reload daemon**
-   - **Windows:** `.\target\release\agy-theme.exe install` (or `agy-theme.bat install` / `powershell -ExecutionPolicy Bypass -File scripts/install-win.ps1`)
-   - **macOS / Linux:** `bash scripts/install-unix.sh` (or `--foreground` for interactive testing)
+4. **Ensure binaries & build payload (Cross-Platform via `fahmi0812/Agikit-Thema`)**
+   - Prefer the cross-platform installer wrappers, which automatically fetch `SHA256SUMS.txt`-verified prebuilt release binaries from `https://github.com/fahmi0812/Agikit-Thema/releases/latest/download/` and fall back to `cargo build --release` when unavailable or unsupported:
+     - **Windows (`x86_64`):** `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-win.ps1 -EnsureBinariesOnly` (add `-Update` to refresh prebuilts or `-FromSource` to compile locally).
+     - **Linux / macOS (`linux-x86_64`, `macos-arm64`, `macos-x86_64`):** `bash scripts/install-unix.sh --ensure-binaries-only` (add `--update` to refresh prebuilts or `--from-source` to compile locally).
+   - **Building from source manually:** Run `cargo build --release` (on Windows without MSVC Build Tools, install `rustup` with `--default-toolchain stable-x86_64-pc-windows-gnu`).
+   - Build the Lazy HTTP bundle: `.\target\release\agy-theme.exe build` (Windows) or `./target/release/agy-theme build` (Linux/macOS), and optionally `node --check dist/theme_payload.js` if Node.js is available.
+5. **Install auto-start / hot-reload daemon & restart Antigravity**
+   - **Windows:** `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-win.ps1` (or `.\agy-theme.bat install`).
+     - If `DevToolsActivePort` is not active yet, instruct the user to **quit Antigravity completely (System Tray -> Quit)** and reopen it from Desktop / Start Menu so `--remote-debugging-port=0` takes effect.
+   - **Linux:** `bash scripts/install-unix.sh` (or `--foreground` for interactive testing). Installs `systemd --user` service and creates a user-scoped `.desktop` copy-override in `~/.local/share/applications/` without overwriting custom user `.desktop` files.
+     - If `DevToolsActivePort` is not active yet, instruct the user to close Antigravity and reopen it from their app launcher (or run `antigravity --remote-debugging-port=0`). For Flatpak/AppImage/custom profiles, set `AGY_PORT_FILE=/path/to/DevToolsActivePort`.
+   - **macOS:** `bash scripts/install-unix.sh` (installs `~/Library/LaunchAgents/io.antigravity.custom-theme.plist` and strips `com.apple.quarantine` on downloaded binaries).
+     - If `DevToolsActivePort` is not active yet, instruct the user to quit Antigravity (`Cmd+Q`) and launch with `open -a Antigravity --args --remote-debugging-port=0`.
    - If the daemon is already running, rebuilding `dist/theme_payload.js` triggers automatic hot-reload via `(modified, len)` stamp check.
-   - If `DevToolsActivePort` is not active yet after first install, inform the user to **quit Antigravity completely (System Tray -> Quit)** and reopen it from Desktop / Start Menu so `--remote-debugging-port=0` takes effect.
 6. **Verify live via CDP**
-   - Run `.\target\release\agy-theme.exe verify` while Antigravity is open.
+   - **Windows:** `.\target\release\agy-theme.exe verify`
+   - **Linux / macOS:** `./target/release/agy-theme verify`
    - Confirm `themeActive: true`, `hasLiveBlurRule: false`, `hasSelectorCount: 0`, `settingsTriggerPresent: true`, valid `.agy-shell` background, and readable composer pills before reporting success.
 
 ## Non-Negotiable Architecture Rules

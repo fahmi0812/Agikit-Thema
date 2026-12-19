@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -653,4 +653,415 @@ fn cli_status_isolated_root_reports_stopped() {
         text.contains("Daemon:      STOPPED"),
         "Expected stopped daemon status, got:\n{text}"
     );
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
+
+struct MockReleaseServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockReleaseServer {
+    fn start(routes: HashMap<String, (u16, Vec<u8>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock release HTTP server");
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream_res else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let raw_target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let path = raw_target.split('?').next().unwrap_or("/");
+                let (status, body) = routes
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| (404, b"Not Found".to_vec()));
+                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let hdr = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        Self {
+            port,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for MockReleaseServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn installer_script_sha256_fail_closed_and_404_fallback() {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let target_info: Option<(&str, &str)> = Some(("linux-x86_64", ""));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let target_info: Option<(&str, &str)> = Some(("macos-arm64", ""));
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let target_info: Option<(&str, &str)> = Some(("macos-x86_64", ""));
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let target_info: Option<(&str, &str)> = Some(("windows-x86_64", ".exe"));
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    )))]
+    let target_info: Option<(&str, &str)> = None;
+
+    let Some((slug, ext)) = target_info else {
+        return;
+    };
+
+    let cli_asset = format!("agy-theme-{slug}{ext}");
+    let daemon_asset = format!("agy-theme-daemon-{slug}{ext}");
+    let cli_payload = b"#!/bin/sh\necho MOCK_PREBUILT_CLI_PAYLOAD_V1\n".to_vec();
+    let daemon_payload = b"#!/bin/sh\necho MOCK_PREBUILT_DAEMON_PAYLOAD_V1\n".to_vec();
+    let cli_hash = sha256_hex(&cli_payload);
+    let daemon_hash = sha256_hex(&daemon_payload);
+
+    let run_case = |routes: HashMap<String, (u16, Vec<u8>)>, case_name: &str| {
+        let srv = MockReleaseServer::start(routes);
+        let root_guard = TempDirGuard::new(&format!("agy_inst_{case_name} with space"));
+        let fake_repo = root_guard.path().join("repo dir");
+        let scripts_dir = fake_repo.join("scripts");
+        let stub_bin = root_guard.path().join("stub_bin");
+        let isolated_home = root_guard.path().join("isolated_home");
+        fs::create_dir_all(&scripts_dir).expect("create fake scripts dir");
+        fs::create_dir_all(&stub_bin).expect("create stub_bin dir");
+        fs::create_dir_all(&isolated_home).expect("create isolated home dir");
+
+        #[cfg(unix)]
+        let output = {
+            use std::os::unix::fs::PermissionsExt;
+            let script_dst = scripts_dir.join("install-unix.sh");
+            fs::copy(repo_root().join("scripts").join("install-unix.sh"), &script_dst)
+                .expect("copy install-unix.sh");
+            fs::set_permissions(&script_dst, fs::Permissions::from_mode(0o755))
+                .expect("chmod install-unix.sh");
+
+            let stub_cargo = stub_bin.join("cargo");
+            fs::write(
+                &stub_cargo,
+                "#!/bin/sh\nmkdir -p target/release\nprintf 'STUB_CARGO_CLI' > target/release/agy-theme\nprintf 'STUB_CARGO_DAEMON' > target/release/agy-theme-daemon\nchmod +x target/release/agy-theme target/release/agy-theme-daemon\n",
+            )
+            .expect("write stub cargo");
+            fs::set_permissions(&stub_cargo, fs::Permissions::from_mode(0o755))
+                .expect("chmod stub cargo");
+
+            let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+            let test_path = format!("{}:{base_path}", stub_bin.display());
+
+            Command::new("bash")
+                .arg(&script_dst)
+                .arg("--ensure-binaries-only")
+                .env("AGY_RELEASE_BASE_URL", srv.base_url())
+                .env("HOME", &isolated_home)
+                .env("PATH", test_path)
+                .env_remove("AGY_BUILD_FROM_SOURCE")
+                .output()
+                .expect("run install-unix.sh --ensure-binaries-only")
+        };
+
+        #[cfg(windows)]
+        let output = {
+            let script_dst = scripts_dir.join("install-win.ps1");
+            fs::copy(repo_root().join("scripts").join("install-win.ps1"), &script_dst)
+                .expect("copy install-win.ps1");
+
+            let stub_cargo = stub_bin.join("cargo.cmd");
+            fs::write(
+                &stub_cargo,
+                "@echo off\r\nif not exist target\\release mkdir target\\release\r\n<nul set /p =STUB_CARGO_CLI> target\\release\\agy-theme.exe\r\n<nul set /p =STUB_CARGO_DAEMON> target\\release\\agy-theme-daemon.exe\r\nexit /b 0\r\n",
+            )
+            .expect("write stub cargo.cmd");
+
+            let base_path = std::env::var("PATH").unwrap_or_default();
+            let test_path = format!("{};{base_path}", stub_bin.display());
+
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script_dst)
+                .arg("-EnsureBinariesOnly")
+                .env("AGY_RELEASE_BASE_URL", srv.base_url())
+                .env("USERPROFILE", &isolated_home)
+                .env("PATH", test_path)
+                .env_remove("AGY_BUILD_FROM_SOURCE")
+                .output()
+                .expect("run install-win.ps1 -EnsureBinariesOnly")
+        };
+
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let cli_out = fake_repo.join("target").join("release").join(format!("agy-theme{ext}"));
+        let daemon_out = fake_repo
+            .join("target")
+            .join("release")
+            .join(format!("agy-theme-daemon{ext}"));
+        (root_guard, output.status.success(), combined, cli_out, daemon_out)
+    };
+
+    // Case 1: Valid SHA256 -> exit 0, exact bytes installed & executable
+    {
+        let manifest = format!("{cli_hash}  {cli_asset}\n{daemon_hash}  {daemon_asset}\n");
+        let mut routes = HashMap::new();
+        routes.insert("/SHA256SUMS.txt".into(), (200, manifest.into_bytes()));
+        routes.insert(format!("/{cli_asset}"), (200, cli_payload.clone()));
+        routes.insert(format!("/{daemon_asset}"), (200, daemon_payload.clone()));
+
+        let (_guard, ok, out, cli_out, daemon_out) = run_case(routes, "valid");
+        assert!(ok, "Valid SHA256 case must succeed. Output:\n{out}");
+        assert_eq!(fs::read(&cli_out).expect("read installed cli"), cli_payload);
+        assert_eq!(
+            fs::read(&daemon_out).expect("read installed daemon"),
+            daemon_payload
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(fs::metadata(&cli_out).unwrap().permissions().mode() & 0o111, 0);
+            assert_ne!(
+                fs::metadata(&daemon_out).unwrap().permissions().mode() & 0o111,
+                0
+            );
+        }
+    }
+
+    // Case 2: Tampered SHA256 -> fail-closed with SECURITY ERROR, target/release untouched
+    {
+        let flipped_first = if cli_hash.starts_with('0') { '1' } else { '0' };
+        let bad_hash = format!("{flipped_first}{}", &cli_hash[1..]);
+        let manifest = format!("{bad_hash}  {cli_asset}\n{daemon_hash}  {daemon_asset}\n");
+        let mut routes = HashMap::new();
+        routes.insert("/SHA256SUMS.txt".into(), (200, manifest.into_bytes()));
+        routes.insert(format!("/{cli_asset}"), (200, cli_payload.clone()));
+        routes.insert(format!("/{daemon_asset}"), (200, daemon_payload.clone()));
+
+        let (_guard, ok, out, cli_out, daemon_out) = run_case(routes, "tampered");
+        assert!(!ok, "Tampered SHA256 must fail-closed. Output:\n{out}");
+        assert!(
+            out.contains("SECURITY ERROR"),
+            "Tampered SHA256 must print SECURITY ERROR. Output:\n{out}"
+        );
+        assert!(!cli_out.exists(), "target/release cli must not be written on mismatch");
+        assert!(
+            !daemon_out.exists(),
+            "target/release daemon must not be written on mismatch"
+        );
+    }
+
+    // Case 3: Missing manifest entry -> fail-closed with SECURITY ERROR, target/release untouched
+    {
+        let manifest = format!("{cli_hash}  {cli_asset}\n");
+        let mut routes = HashMap::new();
+        routes.insert("/SHA256SUMS.txt".into(), (200, manifest.into_bytes()));
+        routes.insert(format!("/{cli_asset}"), (200, cli_payload.clone()));
+        routes.insert(format!("/{daemon_asset}"), (200, daemon_payload.clone()));
+
+        let (_guard, ok, out, cli_out, daemon_out) = run_case(routes, "missing");
+        assert!(!ok, "Missing manifest entry must fail-closed. Output:\n{out}");
+        assert!(
+            out.contains("SECURITY ERROR"),
+            "Missing manifest entry must print SECURITY ERROR. Output:\n{out}"
+        );
+        assert!(!cli_out.exists());
+        assert!(!daemon_out.exists());
+    }
+
+    // Case 4: HTTP 404 -> falls back cleanly to stub cargo build --release
+    {
+        let routes = HashMap::new();
+        let (_guard, ok, out, cli_out, daemon_out) = run_case(routes, "fallback404");
+        assert!(ok, "HTTP 404 must fall back to stub cargo. Output:\n{out}");
+        assert_eq!(fs::read(&cli_out).expect("read stub cli"), b"STUB_CARGO_CLI");
+        assert_eq!(
+            fs::read(&daemon_out).expect("read stub daemon"),
+            b"STUB_CARGO_DAEMON"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_installer_zero_args_is_bash32_set_u_safe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script_src = repo_root().join("scripts").join("install-unix.sh");
+    let script_text = fs::read_to_string(&script_src).expect("read install-unix.sh");
+    assert!(
+        !script_text.contains(r#"for arg in "$@""#),
+        "install-unix.sh must not use `for arg in \"$@\"` (breaks macOS Bash 3.2 under `set -u`)"
+    );
+
+    let root_guard = TempDirGuard::new("agy_unix_zero_args with space");
+    let fake_repo = root_guard.path().join("repo dir");
+    let scripts_dir = fake_repo.join("scripts");
+    let release_dir = fake_repo.join("target").join("release");
+    fs::create_dir_all(&scripts_dir).expect("create scripts dir");
+    fs::create_dir_all(&release_dir).expect("create target/release dir");
+
+    let script_dst = scripts_dir.join("install-unix.sh");
+    fs::copy(&script_src, &script_dst).expect("copy install-unix.sh");
+    fs::set_permissions(&script_dst, fs::Permissions::from_mode(0o755))
+        .expect("chmod install-unix.sh");
+
+    let stub_cli = release_dir.join("agy-theme");
+    let stub_daemon = release_dir.join("agy-theme-daemon");
+    fs::write(&stub_cli, "#!/bin/sh\nprintf 'STUB_INVOKED:%s\\n' \"$*\"\n")
+        .expect("write stub agy-theme");
+    fs::write(&stub_daemon, "#!/bin/sh\nexit 0\n").expect("write stub agy-theme-daemon");
+    fs::set_permissions(&stub_cli, fs::Permissions::from_mode(0o755))
+        .expect("chmod stub agy-theme");
+    fs::set_permissions(&stub_daemon, fs::Permissions::from_mode(0o755))
+        .expect("chmod stub agy-theme-daemon");
+
+    let output = Command::new("bash")
+        .arg(&script_dst)
+        .env_remove("AGY_BUILD_FROM_SOURCE")
+        .output()
+        .expect("run install-unix.sh with 0 arguments");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "0-arg install-unix.sh must succeed without unbound variable.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.to_ascii_lowercase().contains("unbound variable"),
+        "stderr must not contain unbound variable error:\n{stderr}"
+    );
+    let expected_line = format!("STUB_INVOKED:--root {} install", fake_repo.display());
+    assert_eq!(stdout.trim(), expected_line);
 }

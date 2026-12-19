@@ -6,6 +6,7 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    agy_theme::sys::ignore_sighup();
     let args: Vec<String> = env::args().skip(1).collect();
     let mut explicit_root: Option<PathBuf> = None;
     let mut watch_themes = false;

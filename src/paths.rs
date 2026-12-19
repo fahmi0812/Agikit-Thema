@@ -144,6 +144,43 @@ pub fn resolve_port_file() -> PathBuf {
         })
 }
 
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+fn linux_port_file_candidates(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+    let xdg = xdg_config_home.filter(|p| !p.as_os_str().is_empty());
+    let home = home.filter(|p| !p.as_os_str().is_empty());
+    let mut out = Vec::new();
+    fn push_pair(out: &mut Vec<PathBuf>, base: &Path) {
+        let lower = base.join("antigravity").join("DevToolsActivePort");
+        let upper = base.join("Antigravity").join("DevToolsActivePort");
+        if !out.contains(&lower) {
+            out.push(lower);
+        }
+        if !out.contains(&upper) {
+            out.push(upper);
+        }
+    }
+
+    if let Some(x) = xdg {
+        push_pair(&mut out, x);
+    }
+    if let Some(h) = home {
+        let home_cfg = h.join(".config");
+        if xdg != Some(home_cfg.as_path()) {
+            push_pair(&mut out, &home_cfg);
+        }
+        let snap_cfg = h
+            .join("snap")
+            .join("antigravity")
+            .join("current")
+            .join(".config");
+        push_pair(&mut out, &snap_cfg);
+    }
+    if out.is_empty() {
+        push_pair(&mut out, Path::new(".config"));
+    }
+    out
+}
+
 fn default_port_file_candidates() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
@@ -169,18 +206,9 @@ fn default_port_file_candidates() -> Vec<PathBuf> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let xdg = env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                env::var_os("HOME")
-                    .map(|h| PathBuf::from(h).join(".config"))
-                    .unwrap_or_else(|| PathBuf::from(".config"))
-            });
-        vec![
-            xdg.join("antigravity").join("DevToolsActivePort"),
-            xdg.join("Antigravity").join("DevToolsActivePort"),
-        ]
+        let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let home = env::var_os("HOME").map(PathBuf::from);
+        linux_port_file_candidates(xdg.as_deref(), home.as_deref())
     }
 }
 
@@ -214,5 +242,70 @@ mod tests {
         assert!(paths.engine_js.is_file());
         assert!(paths.themes_assets_dir.is_dir());
         assert!(paths.user_media_dir.is_dir());
+    }
+
+    #[test]
+    fn linux_port_file_candidates_handles_xdg_home_dedup_empty_and_none() {
+        // Custom XDG + HOME -> XDG pair, HOME/.config pair, Snap pair
+        let custom = linux_port_file_candidates(
+            Some(Path::new("/tmp/xdg")),
+            Some(Path::new("/home/alice")),
+        );
+        assert_eq!(
+            custom,
+            vec![
+                PathBuf::from("/tmp/xdg/antigravity/DevToolsActivePort"),
+                PathBuf::from("/tmp/xdg/Antigravity/DevToolsActivePort"),
+                PathBuf::from("/home/alice/.config/antigravity/DevToolsActivePort"),
+                PathBuf::from("/home/alice/.config/Antigravity/DevToolsActivePort"),
+                PathBuf::from(
+                    "/home/alice/snap/antigravity/current/.config/antigravity/DevToolsActivePort"
+                ),
+                PathBuf::from(
+                    "/home/alice/snap/antigravity/current/.config/Antigravity/DevToolsActivePort"
+                ),
+            ]
+        );
+
+        // Unset XDG + HOME -> HOME/.config pair + Snap pair
+        let unset_xdg = linux_port_file_candidates(None, Some(Path::new("/home/alice")));
+        assert_eq!(
+            unset_xdg,
+            vec![
+                PathBuf::from("/home/alice/.config/antigravity/DevToolsActivePort"),
+                PathBuf::from("/home/alice/.config/Antigravity/DevToolsActivePort"),
+                PathBuf::from(
+                    "/home/alice/snap/antigravity/current/.config/antigravity/DevToolsActivePort"
+                ),
+                PathBuf::from(
+                    "/home/alice/snap/antigravity/current/.config/Antigravity/DevToolsActivePort"
+                ),
+            ]
+        );
+
+        // Dedup when XDG == $HOME/.config
+        let dedup = linux_port_file_candidates(
+            Some(Path::new("/home/alice/.config")),
+            Some(Path::new("/home/alice")),
+        );
+        assert_eq!(dedup, unset_xdg);
+
+        // Empty string XDG ignored
+        let empty_xdg = linux_port_file_candidates(
+            Some(Path::new("")),
+            Some(Path::new("/home/alice")),
+        );
+        assert_eq!(empty_xdg, unset_xdg);
+
+        // Both empty or None -> relative .config fallback
+        let both_empty =
+            linux_port_file_candidates(Some(Path::new("")), Some(Path::new("")));
+        let both_none = linux_port_file_candidates(None, None);
+        let expected_fallback = vec![
+            PathBuf::from(".config/antigravity/DevToolsActivePort"),
+            PathBuf::from(".config/Antigravity/DevToolsActivePort"),
+        ];
+        assert_eq!(both_empty, expected_fallback);
+        assert_eq!(both_none, expected_fallback);
     }
 }

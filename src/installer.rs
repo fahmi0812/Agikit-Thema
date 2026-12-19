@@ -1,20 +1,365 @@
 use crate::builder::{build_payload, BuildOptions};
 use crate::cdp::{cleanup_open_pages, fetch_targets, filter_antigravity_pages};
+#[cfg(unix)]
+use crate::config::atomic_write;
 use crate::paths::{read_port_info, resolve_daemon_exe, resolve_port_file, AppPaths};
 use crate::sys::{is_pid_alive, process_memory_stats, spawn_detached, terminate_pid};
 use crate::Result;
 use std::fs;
-#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 const SERVICE_LABEL: &str = "io.antigravity.custom-theme";
 #[cfg(all(unix, not(target_os = "macos")))]
 const SYSTEMD_UNIT: &str = "antigravity-custom-theme.service";
 #[cfg(windows)]
 const WIN_TASK_NAME: &str = "AntigravityCustomTheme";
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos")))),
+    allow(dead_code)
+)]
+const DESKTOP_MANAGED_COPY_MARKER: &str = "# Managed by agy-theme (copied-override)";
+
+fn is_dedicated_daemon_exe(exe: &Path) -> bool {
+    exe.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("agy-theme-daemon"))
+        .unwrap_or(false)
+}
+
+fn await_or_start_daemon(paths: &AppPaths, watch_themes: bool) -> Result<u32> {
+    for _ in 0..12 {
+        if let Some(pid) = read_running_pid(paths) {
+            return Ok(pid);
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    start_daemon(paths, watch_themes)
+}
+
+fn format_pid_mem_note(pid: u32) -> String {
+    process_memory_stats(pid)
+        .map(|m| format!(" (~{:.2} MB RAM)", m.working_set_kb as f64 / 1024.0))
+        .unwrap_or_default()
+}
+
+fn stop_managed_service_if_any() {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", SYSTEMD_UNIT])
+            .output();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let plist = macos_plist_path();
+        if plist.is_file() {
+            bootout_macos_plist(&plist);
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos")))),
+    allow(dead_code)
+)]
+fn systemd_escape_working_dir(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' => {}
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos")))),
+    allow(dead_code)
+)]
+fn systemd_quote_arg(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' => {}
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos")))),
+    allow(dead_code)
+)]
+fn render_systemd_unit(
+    daemon_exe: &str,
+    root: &str,
+    is_dedicated_daemon: bool,
+    watch_themes: bool,
+) -> String {
+    let mut exec = systemd_quote_arg(daemon_exe);
+    if !is_dedicated_daemon {
+        exec.push_str(" daemon");
+    }
+    exec.push_str(" --root ");
+    exec.push_str(&systemd_quote_arg(root));
+    if watch_themes {
+        exec.push_str(" --watch-themes");
+    }
+    let workdir = systemd_escape_working_dir(root);
+    format!(
+        "[Unit]\nDescription=Antigravity Custom Theme Rust Daemon\nAfter=default.target\n\n[Service]\nType=simple\nWorkingDirectory={workdir}\nExecStart={exec}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n"
+    )
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn xml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn render_macos_plist(
+    daemon_exe: &str,
+    root: &str,
+    log_file: &str,
+    is_dedicated_daemon: bool,
+    watch_themes: bool,
+) -> String {
+    let mut args_xml = format!("        <string>{}</string>\n", xml_escape(daemon_exe));
+    if !is_dedicated_daemon {
+        args_xml.push_str("        <string>daemon</string>\n");
+    }
+    args_xml.push_str("        <string>--root</string>\n");
+    args_xml.push_str(&format!("        <string>{}</string>\n", xml_escape(root)));
+    if watch_themes {
+        args_xml.push_str("        <string>--watch-themes</string>\n");
+    }
+    let root_esc = xml_escape(root);
+    let log_esc = xml_escape(log_file);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{SERVICE_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+{args_xml}    </array>
+    <key>WorkingDirectory</key>
+    <string>{root_esc}</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log_esc}</string>
+    <key>StandardErrorPath</key>
+    <string>{log_esc}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos")))),
+    allow(dead_code)
+)]
+fn is_freedesktop_field_code(b: u8) -> bool {
+    matches!(
+        b,
+        b'f' | b'F'
+            | b'u'
+            | b'U'
+            | b'd'
+            | b'D'
+            | b'n'
+            | b'N'
+            | b'i'
+            | b'c'
+            | b'k'
+            | b'v'
+            | b'm'
+    )
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos")))),
+    allow(dead_code)
+)]
+fn patch_desktop_exec_line(line: &str) -> Option<String> {
+    let val = line.strip_prefix("Exec=")?;
+    let trimmed = val.trim_end();
+    if trimmed.trim().is_empty() || trimmed.contains("--remote-debugging-port") {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut insert_at: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+            }
+            b'-' => {
+                let at_token_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                let is_double_dash = at_token_start
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'-'
+                    && (i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace());
+                if is_double_dash {
+                    insert_at = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            b'%' => {
+                if i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'%' {
+                        i += 2;
+                        continue;
+                    }
+                    if is_freedesktop_field_code(bytes[i + 1]) {
+                        let mut tok_start = i;
+                        while tok_start > 0 && !bytes[tok_start - 1].is_ascii_whitespace() {
+                            tok_start -= 1;
+                        }
+                        insert_at = Some(tok_start);
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let patched_val = if let Some(pos) = insert_at {
+        let before = trimmed[..pos].trim_end();
+        let after = trimmed[pos..].trim_start();
+        if before.is_empty() {
+            format!("--remote-debugging-port=0 {after}")
+        } else {
+            format!("{before} --remote-debugging-port=0 {after}")
+        }
+    } else {
+        format!("{trimmed} --remote-debugging-port=0")
+    };
+    Some(format!("Exec={patched_val}"))
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos")))),
+    allow(dead_code)
+)]
+fn is_managed_desktop_copy(content: &str) -> bool {
+    content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        == Some(DESKTOP_MANAGED_COPY_MARKER)
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos")))),
+    allow(dead_code)
+)]
+fn patch_desktop_entry_copy(content: &str) -> Option<String> {
+    let mut in_target_section = false;
+    let mut changed = 0usize;
+    let mut out_lines: Vec<String> = Vec::new();
+    let already_marked = is_managed_desktop_copy(content);
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_target_section = trimmed == "[Desktop Entry]"
+                || (trimmed.starts_with("[Desktop Action ") && trimmed.len() > 17);
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_target_section {
+            if let Some(patched) = patch_desktop_exec_line(line) {
+                out_lines.push(patched);
+                changed += 1;
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if changed == 0 {
+        return None;
+    }
+
+    let mut out = String::new();
+    if !already_marked {
+        out.push_str(DESKTOP_MANAGED_COPY_MARKER);
+        out.push('\n');
+    }
+    out.push_str(&out_lines.join("\n"));
+    out.push('\n');
+    Some(out)
+}
 
 pub fn read_running_pid(paths: &AppPaths) -> Option<u32> {
     let raw = fs::read_to_string(&paths.pid_file).ok()?;
@@ -27,6 +372,7 @@ pub fn read_running_pid(paths: &AppPaths) -> Option<u32> {
 }
 
 pub fn stop_daemon(paths: &AppPaths) -> Result<Option<u32>> {
+    stop_managed_service_if_any();
     if !paths.pid_file.is_file() {
         return Ok(None);
     }
@@ -140,11 +486,7 @@ pub fn start_daemon(paths: &AppPaths, watch_themes: bool) -> Result<u32> {
     }
 
     let root_str = paths.root.to_string_lossy().to_string();
-    let is_dedicated_daemon = daemon_exe
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("agy-theme-daemon"))
-        .unwrap_or(false);
+    let is_dedicated_daemon = is_dedicated_daemon_exe(&daemon_exe);
 
     let mut args: Vec<&str> = Vec::new();
     if !is_dedicated_daemon {
@@ -216,7 +558,7 @@ pub fn print_status(paths: &AppPaths) {
         }
         None => {
             println!(
-                "Antigravity: CDP port NOT found (expected at {})",
+                "Antigravity: CDP port NOT found (expected at {}; override with AGY_PORT_FILE=/path/to/DevToolsActivePort)",
                 resolve_port_file().display()
             );
         }
@@ -294,11 +636,7 @@ fn install_windows(paths: &AppPaths, no_startup: bool, watch_themes: bool) -> Re
     let daemon_exe = resolve_daemon_exe();
     let root_str = paths.root.to_string_lossy().to_string();
     let daemon_str = daemon_exe.to_string_lossy().to_string();
-    let is_dedicated = daemon_exe
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("agy-theme-daemon"))
-        .unwrap_or(false);
+    let is_dedicated = is_dedicated_daemon_exe(&daemon_exe);
 
     let mut daemon_args = if is_dedicated {
         format!(r#"--root "{}""#, root_str)
@@ -402,24 +740,13 @@ foreach ($Dir in $SearchDirs) {{
         return Err(format!("Windows shortcut/service setup failed: {stderr}").into());
     }
 
-    let mut running_pid = None;
-    if !no_startup {
-        for _ in 0..12 {
-            if let Some(pid) = read_running_pid(paths) {
-                running_pid = Some(pid);
-                break;
-            }
-            thread::sleep(Duration::from_millis(150));
-        }
-    }
-    let pid = match running_pid {
-        Some(p) => p,
-        None => start_daemon(paths, watch_themes)?,
+    let pid = if no_startup {
+        start_daemon(paths, watch_themes)?
+    } else {
+        await_or_start_daemon(paths, watch_themes)?
     };
 
-    let mem_note = process_memory_stats(pid)
-        .map(|m| format!(" (~{:.2} MB RAM)", m.working_set_kb as f64 / 1024.0))
-        .unwrap_or_default();
+    let mem_note = format_pid_mem_note(pid);
     println!("[install] Rust daemon running silently (PID {pid}){mem_note}.");
 
     if read_port_info().is_none() {
@@ -431,102 +758,309 @@ foreach ($Dir in $SearchDirs) {{
 }
 
 #[cfg(target_os = "macos")]
+fn macos_plist_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{SERVICE_LABEL}.plist"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_gui_domain() -> Option<String> {
+    let out = std::process::Command::new("id").arg("-u").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("gui/{uid}"))
+}
+
+#[cfg(target_os = "macos")]
+fn bootout_macos_plist(plist_path: &Path) {
+    let plist_s = plist_path.to_string_lossy();
+    let ok = macos_gui_domain()
+        .and_then(|dom| {
+            std::process::Command::new("launchctl")
+                .args(["bootout", &dom, plist_s.as_ref()])
+                .output()
+                .ok()
+        })
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = std::process::Command::new("launchctl")
+            .args(["unload", plist_s.as_ref()])
+            .output();
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn install_macos(paths: &AppPaths, no_startup: bool, watch_themes: bool) -> Result<()> {
     use std::process::Command;
+
     if no_startup {
+        stop_managed_service_if_any();
         let pid = start_daemon(paths, watch_themes)?;
-        println!("[install] Rust daemon running (PID {pid}).");
+        let mem_note = format_pid_mem_note(pid);
+        println!("[install] Rust daemon running (PID {pid}){mem_note}.");
+        if read_port_info().is_none() {
+            println!(
+                "[install] Note: DevToolsActivePort not found yet. Launch Antigravity with: open -a Antigravity --args --remote-debugging-port=0 (or set AGY_PORT_FILE)."
+            );
+        }
         return Ok(());
     }
+
     let daemon_exe = resolve_daemon_exe();
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let plist_dir = Path::new(&home).join("Library").join("LaunchAgents");
-    fs::create_dir_all(&plist_dir)?;
-    let plist_path = plist_dir.join(format!("{SERVICE_LABEL}.plist"));
-
-    let extra_arg = if watch_themes {
-        "        <string>--watch-themes</string>\n"
-    } else {
-        ""
-    };
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{SERVICE_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{}</string>
-        <string>--root</string>
-        <string>{}</string>
-{extra_arg}    </array>
-    <key>WorkingDirectory</key>
-    <string>{}</string>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>{}</string>
-    <key>StandardErrorPath</key>
-    <string>{}</string>
-</dict>
-</plist>
-"#,
-        daemon_exe.display(),
-        paths.root.display(),
-        paths.root.display(),
-        paths.log_file.display(),
-        paths.log_file.display(),
+    let plist_path = macos_plist_path();
+    let plist = render_macos_plist(
+        &daemon_exe.to_string_lossy(),
+        &paths.root.to_string_lossy(),
+        &paths.log_file.to_string_lossy(),
+        is_dedicated_daemon_exe(&daemon_exe),
+        watch_themes,
     );
-    fs::write(&plist_path, plist)?;
+    atomic_write(&plist_path, plist.as_bytes())?;
 
-    let _ = Command::new("launchctl")
-        .args(["unload", &plist_path.to_string_lossy()])
-        .output();
-    let _ = Command::new("launchctl")
-        .args(["load", "-w", &plist_path.to_string_lossy()])
-        .output();
-    println!("[install] LaunchAgent installed: {}", plist_path.display());
+    bootout_macos_plist(&plist_path);
+    let plist_s = plist_path.to_string_lossy();
+    let bootstrapped = macos_gui_domain()
+        .and_then(|dom| {
+            Command::new("launchctl")
+                .args(["bootstrap", &dom, plist_s.as_ref()])
+                .output()
+                .ok()
+        })
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !bootstrapped {
+        let _ = Command::new("launchctl")
+            .args(["load", "-w", plist_s.as_ref()])
+            .output();
+    }
+
+    let pid = await_or_start_daemon(paths, watch_themes)?;
+    let mem_note = format_pid_mem_note(pid);
+    println!(
+        "[install] LaunchAgent installed: {} (PID {pid}){mem_note}.",
+        plist_path.display()
+    );
+    if read_port_info().is_none() {
+        println!(
+            "[install] Note: DevToolsActivePort not found yet. Launch Antigravity with: open -a Antigravity --args --remote-debugging-port=0 (or set AGY_PORT_FILE)."
+        );
+    }
     Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_systemd_unit_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("systemd").join("user")
+    } else {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join(".config").join("systemd").join("user")
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_user_applications_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("applications")
+    } else {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join(".local").join("share").join("applications")
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_system_applications_dirs() -> Vec<PathBuf> {
+    let raw = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    raw.split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(s).join("applications"))
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn patch_linux_desktop_entries() {
+    use std::collections::HashSet;
+    use std::process::Command;
+
+    let user_apps_dir = linux_user_applications_dir();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut any_written = false;
+
+    for sys_dir in linux_system_applications_dirs() {
+        let Ok(entries) = fs::read_dir(&sys_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let lower = file_name.to_ascii_lowercase();
+            if !lower.ends_with(".desktop")
+                || !lower.contains("antigravity")
+                || lower.contains("url-handler")
+            {
+                continue;
+            }
+            if !seen_names.insert(file_name.clone()) {
+                continue;
+            }
+            let src_path = entry.path();
+            if !src_path.is_file() {
+                continue;
+            }
+            let dst_path = user_apps_dir.join(&file_name);
+            if dst_path.is_file() {
+                let existing = fs::read_to_string(&dst_path).unwrap_or_default();
+                if !is_managed_desktop_copy(&existing) {
+                    if !existing.contains("--remote-debugging-port") {
+                        println!(
+                            "[install] Skipped user-owned desktop override {} (add --remote-debugging-port=0 to its Exec= line manually).",
+                            dst_path.display()
+                        );
+                    }
+                    continue;
+                }
+            }
+            let Ok(src_content) = fs::read_to_string(&src_path) else {
+                continue;
+            };
+            if let Some(patched) = patch_desktop_entry_copy(&src_content) {
+                if atomic_write(&dst_path, patched.as_bytes()).is_ok() {
+                    println!(
+                        "[install] Patched CDP flag in managed desktop override: {}",
+                        dst_path.display()
+                    );
+                    any_written = true;
+                }
+            }
+        }
+    }
+
+    if any_written {
+        let _ = Command::new("update-desktop-database")
+            .arg(&user_apps_dir)
+            .output();
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cleanup_linux_desktop_entries() {
+    use std::process::Command;
+
+    let user_apps_dir = linux_user_applications_dir();
+    let Ok(entries) = fs::read_dir(&user_apps_dir) else {
+        return;
+    };
+    let mut any_removed = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_desktop = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("desktop"))
+            .unwrap_or(false);
+        if !is_desktop || !path.is_file() {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path) {
+            if is_managed_desktop_copy(&content) && fs::remove_file(&path).is_ok() {
+                println!(
+                    "[uninstall] Removed managed desktop override: {}",
+                    path.display()
+                );
+                any_removed = true;
+            }
+        }
+    }
+    if any_removed {
+        let _ = Command::new("update-desktop-database")
+            .arg(&user_apps_dir)
+            .output();
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn install_linux(paths: &AppPaths, no_startup: bool, watch_themes: bool) -> Result<()> {
     use std::process::Command;
+
+    patch_linux_desktop_entries();
+
     if no_startup {
+        stop_managed_service_if_any();
         let pid = start_daemon(paths, watch_themes)?;
-        println!("[install] Rust daemon running (PID {pid}).");
+        let mem_note = format_pid_mem_note(pid);
+        println!("[install] Rust daemon running (PID {pid}){mem_note}.");
+        if read_port_info().is_none() {
+            println!(
+                "[install] Note: DevToolsActivePort not found yet. Quit Antigravity completely and relaunch from your app launcher (or run: antigravity --remote-debugging-port=0; override path via AGY_PORT_FILE)."
+            );
+        }
         return Ok(());
     }
-    let daemon_exe = resolve_daemon_exe();
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let unit_dir = Path::new(&home).join(".config/systemd/user");
-    fs::create_dir_all(&unit_dir)?;
-    let unit_path = unit_dir.join(SYSTEMD_UNIT);
 
-    let extra = if watch_themes { " --watch-themes" } else { "" };
-    let unit = format!(
-        "[Unit]\nDescription=Antigravity Custom Theme Rust Daemon\nAfter=default.target\n\n[Service]\nType=simple\nWorkingDirectory={}\nExecStart={} --root \"{}\"{extra}\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
-        paths.root.display(),
-        daemon_exe.display(),
-        paths.root.display(),
+    let daemon_exe = resolve_daemon_exe();
+    let unit_path = linux_systemd_unit_dir().join(SYSTEMD_UNIT);
+    let unit = render_systemd_unit(
+        &daemon_exe.to_string_lossy(),
+        &paths.root.to_string_lossy(),
+        is_dedicated_daemon_exe(&daemon_exe),
+        watch_themes,
     );
-    fs::write(&unit_path, unit)?;
+    atomic_write(&unit_path, unit.as_bytes())?;
 
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .output();
-    let status = Command::new("systemctl")
-        .args(["--user", "enable", "--now", SYSTEMD_UNIT])
-        .output();
-    if status.map(|o| o.status.success()).unwrap_or(false) {
-        println!("[install] systemd user service enabled & started: {SYSTEMD_UNIT}");
+    let enabled = Command::new("systemctl")
+        .args(["--user", "enable", SYSTEMD_UNIT])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let restarted = if enabled {
+        Command::new("systemctl")
+            .args(["--user", "restart", SYSTEMD_UNIT])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     } else {
-        let pid = start_daemon(paths, watch_themes)?;
-        println!("[install] systemd --user unavailable; started detached daemon (PID {pid}).");
+        false
+    };
+
+    let pid = await_or_start_daemon(paths, watch_themes)?;
+    let mem_note = format_pid_mem_note(pid);
+    if restarted {
+        println!(
+            "[install] systemd user service enabled & started: {SYSTEMD_UNIT} (PID {pid}){mem_note}."
+        );
+    } else {
+        println!(
+            "[install] systemd --user unavailable; started detached daemon (PID {pid}){mem_note}."
+        );
+    }
+
+    if read_port_info().is_none() {
+        println!(
+            "[install] Note: DevToolsActivePort not found yet. Quit Antigravity completely and relaunch from your app launcher (or run: antigravity --remote-debugging-port=0; override path via AGY_PORT_FILE)."
+        );
     }
     Ok(())
 }
@@ -561,14 +1095,9 @@ fn remove_autostart(paths: &AppPaths) {
     #[cfg(target_os = "macos")]
     {
         let _ = paths;
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let plist = Path::new(&home)
-            .join("Library/LaunchAgents")
-            .join(format!("{SERVICE_LABEL}.plist"));
+        let plist = macos_plist_path();
         if plist.is_file() {
-            let _ = std::process::Command::new("launchctl")
-                .args(["unload", &plist.to_string_lossy()])
-                .output();
+            bootout_macos_plist(&plist);
             let _ = fs::remove_file(&plist);
             println!("[uninstall] Removed LaunchAgent: {}", plist.display());
         }
@@ -577,10 +1106,7 @@ fn remove_autostart(paths: &AppPaths) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = paths;
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let unit = Path::new(&home)
-            .join(".config/systemd/user")
-            .join(SYSTEMD_UNIT);
+        let unit = linux_systemd_unit_dir().join(SYSTEMD_UNIT);
         if unit.is_file() {
             let _ = std::process::Command::new("systemctl")
                 .args(["--user", "disable", "--now", SYSTEMD_UNIT])
@@ -591,5 +1117,124 @@ fn remove_autostart(paths: &AppPaths) {
                 .output();
             println!("[uninstall] Removed systemd user service: {}", unit.display());
         }
+        cleanup_linux_desktop_entries();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_unit_quotes_exec_and_keeps_workdir_unquoted_with_spaces_and_percent() {
+        let root = "/home/fahmi/Downloads/LAB GITHUB/100% Theme";
+        let exe = "/home/fahmi/Downloads/LAB GITHUB/target/release/agy-theme-daemon";
+
+        let unit = render_systemd_unit(exe, root, true, false);
+        assert!(unit.contains(
+            "WorkingDirectory=/home/fahmi/Downloads/LAB GITHUB/100%% Theme\n"
+        ));
+        assert!(unit.contains(
+            "ExecStart=\"/home/fahmi/Downloads/LAB GITHUB/target/release/agy-theme-daemon\" --root \"/home/fahmi/Downloads/LAB GITHUB/100%% Theme\"\n"
+        ));
+        assert!(!unit.contains("WorkingDirectory=\""));
+        assert!(!unit.contains(" daemon "));
+        assert!(!unit.contains("--watch-themes"));
+
+        let fallback_unit = render_systemd_unit(
+            "/opt/My \"App\"/agy-theme",
+            "/tmp/a\nb%c",
+            false,
+            true,
+        );
+        assert!(fallback_unit.contains("WorkingDirectory=/tmp/ab%%c\n"));
+        assert!(fallback_unit.contains(
+            "ExecStart=\"/opt/My \\\"App\\\"/agy-theme\" daemon --root \"/tmp/ab%%c\" --watch-themes\n"
+        ));
+    }
+
+    #[test]
+    fn macos_plist_escapes_xml_and_handles_dedicated_vs_cli_fallback() {
+        let plist = render_macos_plist(
+            "/Users/a & b/LAB <1>/agy-theme",
+            "/Users/a & b/root's \"dir\"",
+            "/Users/a & b/daemon.log",
+            false,
+            true,
+        );
+        assert!(plist.contains("<string>io.antigravity.custom-theme</string>"));
+        assert!(plist.contains("<string>/Users/a &amp; b/LAB &lt;1&gt;/agy-theme</string>"));
+        assert!(plist.contains("<string>daemon</string>"));
+        assert!(plist.contains("<string>--root</string>"));
+        assert!(plist.contains("<string>/Users/a &amp; b/root&apos;s &quot;dir&quot;</string>"));
+        assert!(plist.contains("<string>--watch-themes</string>"));
+        assert!(plist.contains("<string>/Users/a &amp; b/daemon.log</string>"));
+
+        let dedicated = render_macos_plist(
+            "/usr/local/bin/agy-theme-daemon",
+            "/opt/agy",
+            "/opt/agy/daemon.log",
+            true,
+            false,
+        );
+        assert!(!dedicated.contains("<string>daemon</string>"));
+        assert!(!dedicated.contains("<string>--watch-themes</string>"));
+    }
+
+    #[test]
+    fn desktop_exec_and_entry_patching_edge_cases() {
+        // Basic %U field code
+        assert_eq!(
+            patch_desktop_exec_line("Exec=/usr/bin/antigravity %U").as_deref(),
+            Some("Exec=/usr/bin/antigravity --remote-debugging-port=0 %U")
+        );
+        // Unquoted `--` separator before `%U`
+        assert_eq!(
+            patch_desktop_exec_line("Exec=/usr/bin/antigravity -- %U").as_deref(),
+            Some("Exec=/usr/bin/antigravity --remote-debugging-port=0 -- %U")
+        );
+        // Literal `%%u` must NOT be treated as a field code
+        assert_eq!(
+            patch_desktop_exec_line("Exec=/usr/bin/antigravity --arg=%%u").as_deref(),
+            Some("Exec=/usr/bin/antigravity --arg=%%u --remote-debugging-port=0")
+        );
+        // Quoted path with spaces and `%u` inside quotes
+        assert_eq!(
+            patch_desktop_exec_line("Exec=\"/opt/My %u App/antigravity\" %F").as_deref(),
+            Some("Exec=\"/opt/My %u App/antigravity\" --remote-debugging-port=0 %F")
+        );
+        // Idempotent & empty & TryExec
+        assert_eq!(
+            patch_desktop_exec_line("Exec=/usr/bin/antigravity --remote-debugging-port=0 %U"),
+            None
+        );
+        assert_eq!(patch_desktop_exec_line("Exec=   "), None);
+        assert_eq!(patch_desktop_exec_line("TryExec=/usr/bin/antigravity"), None);
+
+        // Full .desktop copy patching: [Desktop Entry] + [Desktop Action], preserves TryExec, adds marker once
+        let sample = "[Desktop Entry]\nName=Antigravity\nTryExec=/usr/bin/antigravity\nExec=/usr/bin/antigravity %U\n\n[Desktop Action new-empty-window]\nName=New Empty Window\nExec=/usr/bin/antigravity --new-window %F\n\n[Other Section]\nExec=/usr/bin/untouched\n";
+        assert!(!is_managed_desktop_copy(sample));
+
+        let patched = patch_desktop_entry_copy(sample).expect("should patch desktop copy");
+        assert!(is_managed_desktop_copy(&patched));
+        assert!(patched.starts_with(DESKTOP_MANAGED_COPY_MARKER));
+        assert!(patched.contains("TryExec=/usr/bin/antigravity\n"));
+        assert!(patched.contains("Exec=/usr/bin/antigravity --remote-debugging-port=0 %U\n"));
+        assert!(patched.contains("Exec=/usr/bin/antigravity --new-window --remote-debugging-port=0 %F\n"));
+        assert!(patched.contains("[Other Section]\nExec=/usr/bin/untouched\n"));
+
+        // Second pass must be idempotent (None)
+        assert_eq!(patch_desktop_entry_copy(&patched), None);
+
+        // User-owned override without marker is never detected as managed
+        let user_owned = "# My custom desktop\n[Desktop Entry]\nExec=/usr/bin/antigravity\n";
+        assert!(!is_managed_desktop_copy(user_owned));
+    }
+
+    #[test]
+    fn is_dedicated_daemon_exe_matches_stem_case_insensitively() {
+        assert!(is_dedicated_daemon_exe(Path::new("/usr/bin/agy-theme-daemon")));
+        assert!(is_dedicated_daemon_exe(Path::new("AGY-THEME-DAEMON.EXE")));
+        assert!(!is_dedicated_daemon_exe(Path::new("/usr/bin/agy-theme")));
     }
 }

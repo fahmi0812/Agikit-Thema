@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-14]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clippy component
+        run: rustup component add clippy
+
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run cargo test
+        run: cargo test --verbose
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Verify Unix installer script and CLI smoke test
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/install-unix.sh
+          ./target/release/agy-theme --version
+          ./target/release/agy-theme themes
+
+      - name: Verify PowerShell installer AST and CLI smoke test
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $resolvedPath = (Resolve-Path 'scripts/install-win.ps1').Path
+          $tokens = $null
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($resolvedPath, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors -and $parseErrors.Count -gt 0) {
+            foreach ($err in $parseErrors) {
+              Write-Error $err.ToString()
+            }
+            exit 1
+          }
+          .\target\release\agy-theme.exe --version
+          .\target\release\agy-theme.exe themes

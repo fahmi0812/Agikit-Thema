@@ -1,0 +1,183 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g., v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            file_pattern: ''
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            file_pattern: 'x86-64'
+          - name: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            file_pattern: 'arm64'
+          - name: macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            file_pattern: 'x86_64'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Stage Unix binaries
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          TARGET_NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp "target/${TARGET_TRIPLE}/release/agy-theme" "release-assets/agy-theme-${TARGET_NAME}"
+          cp "target/${TARGET_TRIPLE}/release/agy-theme-daemon" "release-assets/agy-theme-daemon-${TARGET_NAME}"
+          chmod +x release-assets/*
+
+      - name: Stage Windows binaries
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          TARGET_NAME: ${{ matrix.name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "target\${env:TARGET_TRIPLE}\release\agy-theme.exe" "release-assets\agy-theme-${env:TARGET_NAME}.exe" -Force
+          Copy-Item "target\${env:TARGET_TRIPLE}\release\agy-theme-daemon.exe" "release-assets\agy-theme-daemon-${env:TARGET_NAME}.exe" -Force
+
+      - name: Ad-hoc codesign and verify macOS binaries
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET_NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          codesign --force --sign - release-assets/*
+          codesign --verify --verbose=2 release-assets/*
+          if [ "${TARGET_NAME}" = "macos-arm64" ]; then
+            ./release-assets/agy-theme-macos-arm64 --version
+          fi
+
+      - name: Verify Unix binary architecture
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.file_pattern }}
+        run: |
+          set -euo pipefail
+          file release-assets/*
+          for bin in release-assets/*; do
+            file "$bin" | grep -Eq "${EXPECTED_ARCH}"
+          done
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and atomically publish release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${REF_NAME}"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
+
+          (
+            cd dist-release
+            LC_ALL=C sha256sum agy-theme-* | sort -k2 > SHA256SUMS.txt
+          )
+
+          LINE_COUNT="$(wc -l < dist-release/SHA256SUMS.txt | tr -d '[:space:]')"
+          if [ "${LINE_COUNT}" -ne 8 ]; then
+            echo "Expected exactly 8 checksum lines in SHA256SUMS.txt, got ${LINE_COUNT}" >&2
+            cat dist-release/SHA256SUMS.txt >&2
+            exit 1
+          fi
+
+          (
+            cd dist-release
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          IS_DRAFT="$(gh release view "${TAG}" --json isDraft -q .isDraft 2>/dev/null || true)"
+          if [ "${IS_DRAFT}" = "false" ]; then
+            echo "Release ${TAG} is already published; refusing to overwrite a published release." >&2
+            exit 1
+          fi
+
+          if [ -z "${IS_DRAFT}" ]; then
+            gh release create "${TAG}" \
+              --draft \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
+
+          gh release upload "${TAG}" dist-release/* --clobber
+          gh release edit "${TAG}" --draft=false

@@ -10,6 +10,11 @@ pub struct MemoryStats {
     pub private_kb: Option<u64>,
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
 static SHUTDOWN_FLAG: OnceLock<&'static AtomicBool> = OnceLock::new();
 
 pub fn register_shutdown_flag(flag: &'static AtomicBool) {
@@ -29,18 +34,28 @@ pub fn register_shutdown_flag(flag: &'static AtomicBool) {
 
     #[cfg(unix)]
     unsafe {
-        extern "C" {
-            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-        }
         extern "C" fn handler(_sig: i32) {
             if let Some(f) = SHUTDOWN_FLAG.get() {
                 f.store(true, Ordering::SeqCst);
             }
         }
-        signal(2, handler);
-        signal(15, handler);
+        let handler_ptr = handler as *const () as usize;
+        signal(2, handler_ptr);
+        signal(15, handler_ptr);
     }
 }
+
+#[cfg(unix)]
+pub fn ignore_sighup() {
+    const SIGHUP: i32 = 1;
+    const SIG_IGN: usize = 1;
+    unsafe {
+        signal(SIGHUP, SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn ignore_sighup() {}
 
 #[cfg(windows)]
 pub fn is_pid_alive(pid: u32) -> bool {
@@ -70,15 +85,18 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    unsafe { kill(pid as i32, 0) == 0 }
+    unsafe { kill(raw_pid, 0) == 0 }
 }
 
 #[cfg(windows)]
 pub fn terminate_pid(pid: u32) -> bool {
-    if pid == 0 {
+    if pid <= 1 || pid == std::process::id() {
         return false;
     }
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -97,13 +115,16 @@ pub fn terminate_pid(pid: u32) -> bool {
 
 #[cfg(unix)]
 pub fn terminate_pid(pid: u32) -> bool {
-    if pid == 0 {
+    if pid <= 1 || pid == std::process::id() {
         return false;
     }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    unsafe { kill(pid as i32, 15) == 0 }
+    unsafe { kill(raw_pid, 15) == 0 }
 }
 
 #[cfg(windows)]
@@ -213,12 +234,17 @@ pub fn spawn_detached(exe: &Path, args: &[&str], workdir: &Path) -> Result<u32> 
 
     #[cfg(not(windows))]
     {
+        #[cfg(unix)]
+        use std::os::unix::process::CommandExt;
+
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .current_dir(workdir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
         let child = cmd.spawn()?;
         Ok(child.id())
     }
@@ -236,5 +262,15 @@ mod tests {
         let mem = process_memory_stats(pid).expect("memory stats for current process");
         assert!(mem.working_set_kb > 0);
         trim_working_set();
+    }
+
+    #[test]
+    fn pid_guards_reject_invalid_and_overflow_values() {
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        assert!(!terminate_pid(0));
+        assert!(!terminate_pid(1));
+        assert!(!terminate_pid(std::process::id()));
+        assert!(!terminate_pid(u32::MAX));
     }
 }
